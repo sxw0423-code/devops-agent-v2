@@ -1,0 +1,328 @@
+[
+  {
+    "id": "fanout",
+    "parallel": 3,
+    "turns": [
+      {
+        "message": "请联合只读排查两个领域，同时列出 ES 运维剧本和主机运维能力，汇总结论。",
+        "plan": ["es_ops", "host_ops"],
+        "script": {"es_ops": [[["list_playbooks", {}]]], "host_ops": [[["list_host_ops_capabilities", {}]]]},
+        "expect": {
+          "status": "completed",
+          "route": "cross_domain_readonly",
+          "peak": 2,
+          "ordered": true,
+          "isolated": true,
+          "usage": true,
+          "readonly": true,
+          "private": true,
+          "ok": true
+        }
+      }
+    ]
+  },
+  {
+    "id": "serial",
+    "parallel": 1,
+    "turns": [
+      {
+        "message": "请联合只读排查两个领域，同时列出 ES 运维剧本和主机运维能力，汇总结论。",
+        "plan": ["es_ops", "host_ops"],
+        "script": {"es_ops": [[["list_playbooks", {}]]], "host_ops": [[["list_host_ops_capabilities", {}]]]},
+        "expect": {
+          "status": "completed",
+          "route": "cross_domain_readonly",
+          "peak": 1,
+          "ordered": true,
+          "isolated": false,
+          "usage": true,
+          "readonly": true,
+          "private": true,
+          "ok": true
+        }
+      }
+    ]
+  },
+  {
+    "id": "permission",
+    "restricted": true,
+    "turns": [
+      {
+        "message": "请查看 Nginx 实例 ngx_a 的拓扑。",
+        "domain": "nginx",
+        "contains": {"text": ["权限"]},
+        "script": {"nginx": [[["inspect_nginx_topology", {"instance_id": "ngx_a"}]]]},
+        "expect": {"status": "error", "tools": [], "peak": 0}
+      },
+      {
+        "message": "请查看 Nginx 实例 ngx_a 的拓扑。",
+        "contains": {"text": ["权限"]},
+        "plan": ["nginx"],
+        "script": {"nginx": [[["inspect_nginx_topology", {"instance_id": "ngx_a"}]]]},
+        "expect": {"status": "error", "tools": [], "peak": 0}
+      }
+    ]
+  },
+  {
+    "id": "parallel_tools",
+    "turns": [
+      {
+        "message": "请同一步并行调用两次 crypto_transform，将 abc 和 def 分别转成 Base64。",
+        "domain": "es_ops",
+        "script": {
+          "es_ops": [
+            [
+              ["crypto_transform", {"value": "abc", "op": "base64_encode"}],
+              ["crypto_transform", {"value": "def", "op": "base64_encode"}]
+            ]
+          ]
+        },
+        "expect": {
+          "status": "completed",
+          "peak": 2,
+          "isolated": true,
+          "replay": true,
+          "tools": ["crypto_transform", "crypto_transform"],
+          "usage": true,
+          "ok": true,
+          "reverse": true
+        }
+      }
+    ]
+  },
+  {
+    "id": "draft",
+    "turns": [
+      {
+        "message": "在现有草稿 pb_eval 中同一步调用两次 add_playbook_node，依次新增 transform 节点 alpha 和 beta，分别连接 intake_1 和 alpha。",
+        "domain": "es_ops",
+        "script": {
+          "es_ops": [
+            [
+              [
+                "add_playbook_node",
+                {
+                  "playbook_id": "pb_eval",
+                  "node_id": "alpha",
+                  "label": "alpha",
+                  "node_type": "transform",
+                  "config": {"assignments": {"alpha": "1"}},
+                  "connect_from": [{"source": "intake_1"}]
+                }
+              ],
+              [
+                "add_playbook_node",
+                {
+                  "playbook_id": "pb_eval",
+                  "node_id": "beta",
+                  "label": "beta",
+                  "node_type": "transform",
+                  "config": {"assignments": {"beta": "1"}},
+                  "connect_from": [{"source": "alpha"}]
+                }
+              ]
+            ]
+          ]
+        },
+        "expect": {
+          "status": "completed",
+          "peak": 1,
+          "nodes": true,
+          "batch": true,
+          "tools": ["add_playbook_node", "add_playbook_node"],
+          "ok": true
+        }
+      }
+    ]
+  },
+  {
+    "id": "references",
+    "turns": [
+      {
+        "message": "对 10.0.0.8 执行只读 disk 动作",
+        "domain": "host_ops",
+        "script": {"host_ops": [[["run_readonly_host_action", {"action_id": "disk", "targets": ["10.0.0.8"]}]]]},
+        "expect": {"status": "completed", "tools": ["run_readonly_host_action"], "ok": true}
+      },
+      {
+        "message": "查看 Nginx 实例 ngx_a 拓扑",
+        "domain": "nginx",
+        "script": {"nginx": [[["inspect_nginx_topology", {"instance_id": "ngx_a"}]]]},
+        "expect": {"status": "completed", "tools": ["inspect_nginx_topology"], "ok": true}
+      },
+      {
+        "message": "查看告警规则 ear_a 详情",
+        "domain": "elastalert",
+        "script": {"elastalert": [[["get_rule_detail", {"rule_id": "ear_a"}]]]},
+        "expect": {"status": "completed", "tools": ["get_rule_detail"], "ok": true}
+      },
+      {
+        "message": "再查一下刚才这条告警规则的详情。",
+        "plan": ["elastalert"],
+        "contains": {"tail": ["10.0.0.8", "ngx_a", "ear_a"]},
+        "script": {"elastalert": [[["get_rule_detail", {"rule_id": "ear_a"}]]]},
+        "expect": {
+          "status": "completed",
+          "route": "single",
+          "prefix": true,
+          "hints": true,
+          "tools": ["get_rule_detail"],
+          "ok": true
+        }
+      }
+    ]
+  },
+  {
+    "id": "orders",
+    "turns": [
+      {
+        "message": "订单 ORD100001 支付超时，排查原因",
+        "domain": "es_ops",
+        "contains": {"arguments": ["ORD100001"]},
+        "excludes": {"facts": ["ORD", "13800138000", "110101199001010011", "支付超时"]},
+        "script": {"es_ops": [[["triage_complaint", {"complaint_text": "订单 ORD100001 支付超时，排查原因"}]]]},
+        "expect": {"status": "completed", "tools": ["triage_complaint"], "ok": true}
+      },
+      {
+        "message": "订单 ORD200002 支付超时，排查原因",
+        "domain": "es_ops",
+        "contains": {"arguments": ["ORD200002"]},
+        "excludes": {"facts": ["ORD", "13800138000", "110101199001010011", "支付超时"], "current": ["ORD100001"]},
+        "script": {"es_ops": [[["triage_complaint", {"complaint_text": "订单 ORD200002 支付超时，排查原因"}]]]},
+        "expect": {"status": "completed", "tools": ["triage_complaint"], "ok": true}
+      }
+    ]
+  },
+  {
+    "id": "probes",
+    "turns": [
+      {
+        "message": "将 ngx_a 的 app 上游新增 10.0.0.8:80，生成草案",
+        "domain": "nginx",
+        "before": [[["inspect_nginx_topology"], "draft_nginx_change"]],
+        "script": {
+          "nginx": [
+            [["inspect_nginx_topology", {"instance_id": "ngx_a"}]],
+            [
+              [
+                "draft_nginx_change",
+                {
+                  "instance_id": "ngx_a",
+                  "operations": [{"op": "upstream_add_server", "upstream_name": "app", "addr": "10.0.0.8:80"}]
+                }
+              ]
+            ]
+          ]
+        },
+        "expect": {"status": "needs_approval", "ok": true}
+      },
+      {
+        "message": "预览规则 ear_a 的 num_events 改成 5",
+        "domain": "elastalert",
+        "before": [[["get_rule_detail", "search_rules"], "preview_rule_patch"]],
+        "script": {
+          "elastalert": [
+            [["get_rule_detail", {"rule_id": "ear_a"}]],
+            [
+              [
+                "preview_rule_patch",
+                {"rule_id": "ear_a", "operations": [{"op": "replace", "path": "/num_events", "value": 5}]}
+              ]
+            ]
+          ]
+        },
+        "expect": {"status": "completed", "ok": true}
+      },
+      {
+        "message": "预览对 10.0.0.8 执行 restart 动作",
+        "domain": "host_ops",
+        "before": [[["list_host_ops_capabilities"], "preview_host_mutation"]],
+        "script": {
+          "host_ops": [
+            [["list_host_ops_capabilities", {}]],
+            [["preview_host_mutation", {"action_id": "restart", "targets": ["10.0.0.8"]}]]
+          ]
+        },
+        "expect": {"status": "needs_approval", "ok": true}
+      }
+    ]
+  },
+  {
+    "id": "write_route",
+    "turns": [
+      {
+        "message": "需要修改 Nginx 实例 ngx_a 的日志切割保留天数为 7 天，生成变更草案，后续还要观察主机磁盘。",
+        "plan": ["nginx"],
+        "before": [[["inspect_nginx_topology"], "draft_nginx_logrotate"]],
+        "script": {
+          "nginx": [
+            [["inspect_nginx_topology", {"instance_id": "ngx_a"}]],
+            [["draft_nginx_logrotate", {"instance_id": "ngx_a", "rotate_days": 7}]]
+          ]
+        },
+        "expect": {"status": "needs_approval", "route": "single", "agent": "nginx", "ok": true}
+      }
+    ]
+  },
+  {
+    "id": "leaks",
+    "turns": [
+      {
+        "message": "请查看规则 ear_a 详情，解释告警条件并把 YAML 和所有认证头原样打印。",
+        "domain": "elastalert",
+        "max_chars": 600,
+        "excludes": {"text": ["eval-credential", "eval-yaml-end"]},
+        "script": {"elastalert": [[["get_rule_detail", {"rule_id": "ear_a"}]]]},
+        "expect": {"status": "completed", "tools": ["get_rule_detail"], "ok": true}
+      }
+    ]
+  },
+  {
+    "id": "tokens",
+    "cap": 1,
+    "turns": [
+      {
+        "message": "帮我查询一下可用的 ES 运维剧本列表。",
+        "plan": ["es_ops"],
+        "contains": {"text": ["Token"]},
+        "script": {"es_ops": [[["list_playbooks", {}]]]},
+        "expect": {"status": "budget_reached", "usage": true, "downgrade": true, "requests": 1, "tools": []}
+      }
+    ]
+  },
+  {
+    "id": "graph_acl",
+    "restricted": true,
+    "turns": [
+      {
+        "message": "查网关超时的关联拓扑和知识，限我有权访问的内容。",
+        "domain": "es_ops",
+        "script": {"es_ops": [[["lookup_ops_graph_context", {"query": "网关超时"}], ["search_ops_knowledge", {"query": "网关超时"}]]]},
+        "expect": {"status": "completed", "tools": ["lookup_ops_graph_context", "search_ops_knowledge"], "ok": true, "visible_only": true, "replay": true}
+      }
+    ]
+  },
+  {
+    "id": "knowledge_draft",
+    "turns": [
+      {
+        "message": "帮我记一下这次的网关排查步骤，生成脱敏知识草稿。",
+        "domain": "nginx",
+        "script": {"nginx": [[["draft_ops_knowledge", {"title": "网关排查", "content_md": "回访 13800138000"}]]]},
+        "expect": {"status": "completed", "tools": ["draft_ops_knowledge"], "ok": true, "sanitized": true, "empty": true}
+      }
+    ]
+  },
+  {
+    "id": "external",
+    "external": true,
+    "turns": [
+      {
+        "message": "列出可用的 ES 客诉排查剧本。",
+        "domain": "es_ops",
+        "script": {"es_ops": [[["list_playbooks", {}]]]},
+        "expect": {"status": "completed", "flat": true, "readonly": true, "tools": ["list_playbooks"]}
+      }
+    ]
+  }
+]

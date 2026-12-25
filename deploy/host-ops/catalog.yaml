@@ -1,0 +1,290 @@
+schema_version: 1
+actions:
+  - id: host_status
+    name: 主机基础状态巡检
+    description: 采集主机名、负载、内存、本地磁盘、inode 与 CPU Top 10 进程
+    mode: readonly
+    approval_mode: none
+    max_targets: 10
+    timeout_seconds: 15
+    steps:
+      - { name: UPTIME, argv: ["uptime"] }
+      - { name: MEMORY, argv: ["free", "-h"] }
+      - { name: DISK, argv: ["df", "-hPl", "-x", "tmpfs", "-x", "devtmpfs", "-x", "squashfs", "-x", "overlay", "-x", "nfs", "-x", "nfs4", "-x", "cifs", "-x", "fuse"] }
+      - { name: INODE, argv: ["df", "-iPl", "-x", "tmpfs", "-x", "devtmpfs", "-x", "squashfs", "-x", "overlay", "-x", "nfs", "-x", "nfs4", "-x", "cifs", "-x", "fuse"] }
+      - { name: TOP_PROC, argv: ["ps", "-eo", "pid,ppid,user,%cpu,%mem,etime,comm", "--sort=-%cpu"], postprocess: { head_lines: 11 } }
+    params: []
+
+  - id: df_local
+    name: 本地磁盘与 inode 分区概览
+    description: 查看全部本地挂载分区容量与 inode 使用率（自动跳过 NFS/CIFS/FUSE）
+    mode: readonly
+    approval_mode: none
+    max_targets: 10
+    timeout_seconds: 15
+    steps:
+      - { name: DISK, argv: ["df", "-hPl", "-x", "tmpfs", "-x", "devtmpfs", "-x", "squashfs", "-x", "overlay", "-x", "nfs", "-x", "nfs4", "-x", "cifs", "-x", "fuse"] }
+      - { name: INODE, argv: ["df", "-iPl", "-x", "tmpfs", "-x", "devtmpfs", "-x", "squashfs", "-x", "overlay", "-x", "nfs", "-x", "nfs4", "-x", "cifs", "-x", "fuse"] }
+    params: []
+
+  - id: du_top
+    name: 目录空间占用 Top 排行
+    description: 使用 nice 限流扫描指定目录占用（自动跳过跨分区挂载），运维机侧排序取 Top 15
+    mode: readonly
+    approval_mode: none
+    max_targets: 1
+    timeout_seconds: 25
+    argv: ["nice", "-n", "19", "du", "-xk", "--max-depth={{depth}}", "{{path}}"]
+    postprocess: { sort_kb_desc_top: 15 }
+    params:
+      - { key: path, label: 扫描路径, type: path, required: true, hint: "例如 /、/var、/data、/opt" }
+      - { key: depth, label: 扫描深度, type: integer, required: false, default: 2, min: 1, max: 3, hint: "默认 2 层（1~3）" }
+
+  - id: find_large_files
+    name: 分区内大文件定位
+    description: 使用 nice 限流扫描指定目录内超过阈值的大文件，运维机侧按体积倒序取 Top 15
+    mode: readonly
+    approval_mode: none
+    max_targets: 1
+    timeout_seconds: 25
+    argv: ["nice", "-n", "19", "find", "{{path}}", "-xdev", "-type", "f", "-size", "+{{min_mb}}M", "-printf", "%s\t%p\n"]
+    postprocess: { sort_bytes_desc_top: 15 }
+    params:
+      - { key: path, label: 扫描路径, type: path, required: true, hint: "例如 /var/log、/data" }
+      - { key: min_mb, label: 最小文件阈值(MB), type: integer, required: false, default: 50, min: 10, max: 10240, hint: "默认 50 MB" }
+
+  - id: lsof_deleted
+    name: 已删除未释放文件句柄排查
+    description: 检查已被 rm 删除但仍被进程占用磁盘空间的文件句柄
+    mode: readonly
+    approval_mode: none
+    max_targets: 1
+    timeout_seconds: 15
+    argv: ["lsof", "-nP", "+L1"]
+    postprocess: { head_lines: 25 }
+    params: []
+
+  - id: service_status
+    name: 服务运行状态查询
+    description: 查看指定 systemd 服务的运行状态与最近日志摘要
+    mode: readonly
+    approval_mode: none
+    max_targets: 10
+    timeout_seconds: 15
+    argv: ["systemctl", "status", "--no-pager", "--lines=15", "--", "{{service_name}}"]
+    ok_exit_codes: [0, 3]
+    params:
+      - { key: service_name, label: 服务名, type: string, required: true, pattern: "^[A-Za-z0-9._@-]{1,64}$", hint: "如 nginx / chronyd / sshd" }
+
+  - id: port_listen
+    name: 端口监听状态检查
+    description: 查看目标主机 TCP/UDP 监听端口与对应进程，可选按指定端口精确过滤
+    mode: readonly
+    approval_mode: none
+    max_targets: 10
+    timeout_seconds: 15
+    argv: ["ss", "-ltnup"]
+    postprocess: { filter_port_param: port, head_lines: 30 }
+    params:
+      - { key: port, label: 监听端口, type: integer, required: false, min: 1, max: 65535, hint: "留空展示前 30 条监听记录" }
+
+  - id: tail_log
+    name: 查看应用日志尾部
+    description: 只读查看受控日志目录下的文件末尾若干行（强制路径前缀白名单与敏感文件拦截）
+    mode: readonly
+    approval_mode: none
+    max_targets: 5
+    timeout_seconds: 15
+    argv: ["tail", "-n", "{{lines}}", "--", "{{path}}"]
+    postprocess: { head_lines: 500 }
+    params:
+      - { key: path, label: 日志文件路径, type: path, required: true, allowed_prefixes: ["/var/log/", "/opt/", "/data/", "/home/"], hint: "仅限 /var/log/、/opt/、/data/、/home/ 下普通日志" }
+      - { key: lines, label: 行数, type: integer, required: false, default: 100, min: 1, max: 500, hint: "1~500 行，默认 100" }
+
+  - id: journalctl_tail
+    name: 查看 Systemd 服务日志
+    description: 查看指定 systemd 服务最近的 journal 日志
+    mode: readonly
+    approval_mode: none
+    max_targets: 5
+    timeout_seconds: 15
+    argv: ["journalctl", "-u", "{{service_name}}", "-n", "{{lines}}", "--no-pager"]
+    postprocess: { head_lines: 300 }
+    params:
+      - { key: service_name, label: 服务名, type: string, required: true, pattern: "^[A-Za-z0-9._@-]{1,64}$" }
+      - { key: lines, label: 行数, type: integer, required: false, default: 80, min: 1, max: 300 }
+
+  - id: useradd_app
+    name: 批量创建应用用户
+    description: 在目标虚机确保 /APS/usr 父目录存在，批量创建普通应用用户（家目录 /APS/usr/<username>，权限 775）并注入 runner.env 统一合规 SHA-512 初始密码（严禁系统保留用户，幂等不覆盖已有用户密码）
+    mode: mutation
+    approval_mode: approval
+    builtin: useradd_app
+    max_targets: 10
+    timeout_seconds: 30
+    preview_commands:
+      - "mkdir -p /APS/usr"
+      - "useradd -m -d /APS/usr/{{username}} -s /bin/bash -p {{ENV:HOST_OPS_USER_PASSWORD_HASH}} {{username}}"
+      - "chmod 775 /APS/usr/{{username}}"
+      - "id {{username}}"
+    params:
+      - { key: username, label: 应用用户名, type: username, required: true, pattern: "^[a-z][a-z0-9_-]{1,30}$", hint: "小写字母开头，禁止 root/opsadmin 等 40+ 系统保留名" }
+
+  - id: ntp_sync
+    name: NTP 时间同步校准
+    description: 强制校准目标虚机时钟至内网 Chrony / NTP 时钟源（自动优先 chronyc，回退 ntpdate）
+    mode: mutation
+    approval_mode: approval
+    max_targets: 10
+    timeout_seconds: 30
+    steps:
+      - { name: BEFORE_UTC, argv: ["date", "-u", "+%Y-%m-%dT%H:%M:%SZ"] }
+      - { name: SYNC, argv: ["chronyc", "-a", "makestep"], fallback_argv: ["ntpdate", "-u", "{{ENV:HOST_OPS_NTP_SERVER}}"] }
+      - { name: AFTER_UTC, argv: ["date", "-u", "+%Y-%m-%dT%H:%M:%SZ"] }
+    params: []
+
+  - id: net_ping
+    name: 网络 ICMP 连通性探测
+    description: 从一台或多台源虚机向目标 IP/域名发送 ICMP Ping（支持多源并发对照）
+    mode: readonly
+    approval_mode: none
+    max_targets: 10
+    timeout_seconds: 15
+    argv: ["ping", "-c", "3", "-W", "2", "{{destination}}"]
+    postprocess: { head_lines: 20 }
+    params:
+      - { key: destination, label: 目标 IP 或域名, type: string, required: true, pattern: "^[A-Za-z0-9](?:[A-Za-z0-9._-]{0,251}[A-Za-z0-9])?$", hint: "如 10.9.9.9 或 api.internal.example" }
+
+  - id: net_tcp_check
+    name: 网络 TCP 端口连通性检查
+    description: 从一台或多台源虚机通过 telnet 检测目标 IP/域名的 TCP 端口连通性（缺 telnet 时自动回退 nc，支持多源并发对照）
+    mode: readonly
+    approval_mode: none
+    max_targets: 10
+    timeout_seconds: 15
+    argv: ["timeout", "4", "telnet", "{{destination}}", "{{port}}"]
+    fallback_argv: ["timeout", "4", "nc", "-vz", "-w", "3", "{{destination}}", "{{port}}"]
+    ok_exit_codes: [0, 1, 124]
+    postprocess: { tcp_probe_status: true, head_lines: 15 }
+    params:
+      - { key: destination, label: 目标 IP 或域名, type: string, required: true, pattern: "^[A-Za-z0-9](?:[A-Za-z0-9._-]{0,251}[A-Za-z0-9])?$" }
+      - { key: port, label: 目标端口, type: integer, required: true, min: 1, max: 65535 }
+
+  - id: net_traceroute
+    name: 网络路由追踪（Traceroute）
+    description: 从源虚机追踪到目标地址的网络跳点，定位中间防火墙拦截或路由黑洞
+    mode: readonly
+    approval_mode: none
+    max_targets: 5
+    timeout_seconds: 25
+    argv: ["traceroute", "-n", "-w", "2", "-q", "1", "-m", "15", "{{destination}}"]
+    fallback_argv: ["tracepath", "-n", "-m", "15", "{{destination}}"]
+    postprocess: { head_lines: 25 }
+    params:
+      - { key: destination, label: 目标 IP 或域名, type: string, required: true, pattern: "^[A-Za-z0-9](?:[A-Za-z0-9._-]{0,251}[A-Za-z0-9])?$" }
+
+  - id: net_dns_lookup
+    name: 网络 DNS 域名解析检查
+    description: 在源虚机检查指定域名的本地 hosts 与 DNS 解析结果
+    mode: readonly
+    approval_mode: none
+    max_targets: 10
+    timeout_seconds: 15
+    argv: ["getent", "hosts", "{{destination}}"]
+    fallback_argv: ["nslookup", "{{destination}}"]
+    postprocess: { head_lines: 20 }
+    params:
+      - { key: destination, label: 目标域名, type: string, required: true, pattern: "^[A-Za-z0-9](?:[A-Za-z0-9._-]{0,251}[A-Za-z0-9])?$" }
+
+  - id: hosts_inspect
+    name: 检查 /etc/hosts 现有映射
+    description: 只读检查目标主机 /etc/hosts 中是否已存在指定主机名或 IP 的映射，便于决定覆盖或新增
+    mode: readonly
+    approval_mode: none
+    builtin: hosts_inspect
+    max_targets: 10
+    timeout_seconds: 15
+    preview_commands:
+      - "inspect /etc/hosts (hostname={{hostname}}, ip={{ip}})"
+    params:
+      - { key: hostname, label: 目标主机名/域名, type: string, required: false, pattern: "^[A-Za-z0-9](?:[A-Za-z0-9._ -]{0,251}[A-Za-z0-9])?$", hint: "如 api.internal.example（可空格分隔多个别名）" }
+      - { key: ip, label: 目标 IPv4, type: string, required: false, pattern: "^(?:(?:25[0-5]|2[0-4]\\d|1?\\d?\\d)\\.){3}(?:25[0-5]|2[0-4]\\d|1?\\d?\\d)$", hint: "可选，按 IPv4 过滤" }
+
+  - id: hosts_config
+    name: 配置 /etc/hosts 域名映射
+    description: 根据提供的 IP 与主机名原子更新目标主机 /etc/hosts（自动备份并支持预览 Diff；已有相同映射时可选择覆盖 replace 或新增 append）
+    mode: mutation
+    approval_mode: approval
+    builtin: hosts_config
+    supports_preview_diff: true
+    max_targets: 10
+    timeout_seconds: 25
+    preview_commands:
+      - "update /etc/hosts -> {{ip}} {{hostname}} (mode={{conflict_mode}})"
+    params:
+      - { key: ip, label: 映射 IPv4, type: string, required: true, pattern: "^(?:(?:25[0-5]|2[0-4]\\d|1?\\d?\\d)\\.){3}(?:25[0-5]|2[0-4]\\d|1?\\d?\\d)$", hint: "如 10.20.30.40" }
+      - { key: hostname, label: 主机名/域名, type: string, required: true, pattern: "^[A-Za-z0-9](?:[A-Za-z0-9._ -]{0,251}[A-Za-z0-9])?$", hint: "如 api.internal.example（可空格分隔多个别名）" }
+      - { key: conflict_mode, label: 冲突处理策略, type: string, required: false, default: replace, enum: ["replace", "append"], hint: "replace=覆盖已有相同主机名映射；append=保留旧条目并新增一行" }
+
+  - id: nfs_mount
+    name: 新增 NFS 挂载并持久化
+    description: 一键创建本地挂载目录、挂载 NFS、原子写入/更新 /etc/fstab 持久化并将挂载目录权限调整为 777（支持变更前预览 fstab Diff）
+    mode: mutation
+    approval_mode: approval
+    builtin: nfs_mount
+    supports_preview_diff: true
+    max_targets: 10
+    timeout_seconds: 45
+    preview_commands:
+      - "mkdir -p {{mount_point}}"
+      - "mount -t {{fs_type}} -o {{mount_options}} {{nfs_source}} {{mount_point}}"
+      - "update /etc/fstab -> {{nfs_source}} {{mount_point}} {{fs_type}} {{mount_options}} 0 0"
+      - "chmod 777 {{mount_point}}"
+    params:
+      - { key: mount_point, label: 本地挂载路径, type: path, required: true, hint: "例如 /data/nfs/share 或 /mnt/app_shared（禁止系统关键目录）" }
+      - { key: nfs_source, label: NFS 源地址, type: string, required: true, pattern: "^[A-Za-z0-9._-]+:/[A-Za-z0-9._/@+-]{1,255}$", hint: "例如 10.20.30.40:/export/data" }
+      - { key: fs_type, label: 文件系统类型, type: string, required: false, default: nfs, enum: ["nfs", "nfs4"], hint: "默认 nfs" }
+      - { key: mount_options, label: 挂载参数, type: string, required: false, default: "defaults,_netdev", pattern: "^[A-Za-z0-9_=,.-]{1,128}$", hint: "默认 defaults,_netdev" }
+
+  - id: tcp_conn_summary
+    name: TCP 连接概览
+    description: 汇总套接字使用情况并抽样查看 TCP 连接状态
+    mode: readonly
+    approval_mode: none
+    steps:
+      - { name: SUMMARY, argv: ["ss", "-s"] }
+      - { name: TCP, argv: ["ss", "-tan"], postprocess: { head_lines: 40 } }
+    params: []
+
+  - id: mem_oom_check
+    name: 内存与 OOM 排查
+    description: 检查内存用量、内存占用最高的进程及内核错误
+    mode: readonly
+    approval_mode: none
+    steps:
+      - { name: MEMORY, argv: ["free", "-h"] }
+      - { name: TOP_MEM, argv: ["ps", "-eo", "pid,ppid,user,%mem,%cpu,rss,vsz,etime,comm", "--sort=-%mem"], postprocess: { head_lines: 16 } }
+      - { name: KERNEL, argv: ["dmesg", "-T", "--level=err,crit,alert,emerg"], fallback_argv: ["dmesg", "--level=err,crit,alert,emerg"], ok_exit_codes: [0, 1], postprocess: { head_lines: 30 } }
+    params: []
+
+  - id: disk_io_stat
+    name: 磁盘 I/O 采样
+    description: 采集系统负载和磁盘读写延迟，缺少 iostat 时展示平均负载
+    mode: readonly
+    approval_mode: none
+    steps:
+      - { name: VMSTAT, argv: ["vmstat", "1", "3"] }
+      - { name: IOSTAT, argv: ["iostat", "-xz", "1", "2"], fallback_argv: ["cat", "/proc/loadavg"], postprocess: { head_lines: 40 } }
+    params: []
+
+  - id: proc_fd_threads
+    name: 进程线程与文件描述符
+    description: 查看指定进程的线程数、资源限制与文件描述符编号
+    mode: readonly
+    approval_mode: none
+    steps:
+      - { name: PROCESS, argv: ["ps", "-p", "{{pid}}", "-o", "pid,ppid,user,nlwp,%cpu,%mem,rss,etime,args"] }
+      - { name: LIMITS, argv: ["cat", "/proc/{{pid}}/limits"] }
+      - { name: FD, argv: ["ls", "-1", "/proc/{{pid}}/fd"], postprocess: { head_lines: 40 } }
+    params:
+      - { key: pid, label: 进程 ID, type: integer, required: true, min: 1, max: 4194304 }

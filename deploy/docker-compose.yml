@@ -1,0 +1,74 @@
+services:
+  mysql:
+    image: mysql:8.4
+    restart: unless-stopped
+    environment:
+      MYSQL_DATABASE: devops_agent
+      MYSQL_USER: devops
+      MYSQL_PASSWORD: ${MYSQL_PASSWORD:-devops_change_me}
+      MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD:-root_change_me}
+    ports:
+      - "3306:3306"
+    volumes:
+      - mysql_data:/var/lib/mysql
+    healthcheck:
+      test: ["CMD", "mysqladmin", "ping", "-h", "localhost"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  redis:
+    image: redis:7-alpine
+    restart: unless-stopped
+    ports:
+      - "6379:6379"
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  app:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+    restart: unless-stopped
+    depends_on:
+      mysql:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    env_file:
+      - .env
+    environment:
+      DATABASE_URL: mysql+aiomysql://devops:${MYSQL_PASSWORD:-devops_change_me}@mysql:3306/devops_agent?charset=utf8mb4
+      REDIS_URL: redis://redis:6379/0
+      WPS_FETCHER_URL: http://wps-fetcher:8090
+      WPS_FETCHER_TOKEN: ${WPS_FETCHER_TOKEN:-local-dev-wps-fetcher-token-2026}
+    ports:
+      - "${APP_PORT:-8000}:8000"
+    volumes:
+      - app_data:/app/data
+
+  wps-fetcher:
+    build:
+      context: ../wps-fetcher
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    init: true
+    shm_size: "512m"
+    environment:
+      WPS_FETCHER_ENV: development
+      WPS_FETCHER_TOKEN: ${WPS_FETCHER_TOKEN:-local-dev-wps-fetcher-token-2026}
+    expose:
+      - "8090"
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8090/healthz"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 15s
+
+volumes:
+  mysql_data:
+  app_data:

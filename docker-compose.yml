@@ -1,0 +1,45 @@
+# 生产部署推荐 Compose（对接企业已有 MySQL 8 + Redis 7）
+# 离线导入后启动：IMAGE_TAG=2.0.0-amd64 docker compose up -d
+services:
+  devops-agent-v2:
+    image: devops-agent-v2:${IMAGE_TAG:-2.0.55-amd64}
+    container_name: devops-agent-v2
+    restart: unless-stopped
+    env_file:
+      - ./deploy.env
+    ports:
+      - "${APP_PORT:-8000}:8000"
+    volumes:
+      - ./data:/app/data
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8000/api/v2/healthz"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 20s
+    logging:
+      driver: json-file
+      options:
+        max-size: "50m"
+        max-file: "5"
+  wps-fetcher:
+    image: wps-fetcher:${WPS_FETCHER_IMAGE_TAG:-1.0.0-amd64}
+    container_name: wps-fetcher
+    restart: unless-stopped
+    init: true
+    shm_size: "512m"
+    env_file:
+      - ./wps-fetcher.env
+    expose:
+      - "8090"
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8090/healthz"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 15s
+    logging:
+      driver: json-file
+      options:
+        max-size: "50m"
+        max-file: "5"

@@ -1,0 +1,4 @@
+{
+  "offline": {"min_pass_rate": 1.0},
+  "live": {"repeat": 3, "min_pass_rate": 0.9, "min_stable_rate": 0.8}
+}

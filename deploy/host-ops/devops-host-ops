@@ -1,0 +1,2553 @@
+#!/usr/bin/env python3
+"""Controlled Bastion Wrapper for DevOps Agent V2 HostOps.
+
+Python 3.9+ standard-library only (zero pip dependencies).
+Accepts a single JSON request on stdin (<= 16 KiB) and writes a single JSON response on stdout.
+"""
+from __future__ import annotations
+
+import base64
+import ipaddress
+import json
+import os
+import re
+import shlex
+import shutil
+import socket
+import stat
+import subprocess
+import sys
+import time
+import zlib
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path, PurePosixPath
+from typing import Any, Dict, List, Optional, Set, Tuple
+
+WRAPPER_VERSION = "2.0.10"
+MAX_STDIN_BYTES = 16384
+MAX_NGINX_STDIN_BYTES = 524288
+MAX_OUTPUT_CHARS = 12000
+NGINX_BUILTIN_ACTIONS = frozenset({
+    "nginx_probe", "nginx_read_tree", "nginx_validate_stage", "nginx_apply", "nginx_rollback",
+    "nginx_logrotate_inspect", "nginx_logrotate_validate", "nginx_logrotate_apply", "nginx_logrotate_rollback",
+})
+
+ACTION_ID_RE = re.compile(r"^[a-z][a-z0-9_]{1,47}$")
+PARAM_KEY_RE = re.compile(r"^[a-z][a-z0-9_]{0,47}$")
+SAFE_PATH_RE = re.compile(r"^/[A-Za-z0-9._/@+-]{0,255}$")
+DEFAULT_USERNAME_RE = re.compile(r"^[a-z][a-z0-9_-]{1,30}$")
+HASH_PREFIX_RE = re.compile(r"^\$(5|6|y)\$.{12,}$")
+
+RESERVED_USERNAMES: Set[str] = {
+    "root", "bin", "daemon", "adm", "lp", "sync", "shutdown", "halt", "mail",
+    "operator", "games", "ftp", "nobody", "nfsnobody", "systemd-network",
+    "systemd-resolve", "systemd-timesync", "systemd-coredump", "dbus", "polkitd",
+    "sshd", "postfix", "chrony", "ntp", "ntpd", "mysql", "mariadb", "postgres",
+    "postgresql", "redis", "nginx", "apache", "httpd", "www-data", "docker",
+    "kube", "opsadmin", "admin", "administrator", "devops", "ansible", "netprobe",
+    "wheel", "sudo", "sys", "tss", "rpc", "rpcuser", "saslauth", "avahi", "gdm",
+    "qemu", "zabbix", "prometheus", "elasticsearch", "kibana", "logstash", "kafka",
+    "tomcat", "oracle", "ubuntu", "centos", "ec2-user", "cloud-user", "guest",
+}
+
+
+def _base_dir() -> Path:
+    return Path(os.environ.get("HOST_OPS_BASE_DIR", "/etc/devops-host-ops")).resolve()
+
+
+def _catalog_path(base: Path) -> Path:
+    explicit = os.environ.get("HOST_OPS_CATALOG_PATH", "").strip()
+    if explicit:
+        return Path(explicit).resolve()
+    yaml_p = base / "catalog.yaml"
+    json_p = base / "catalog.json"
+    if yaml_p.is_file():
+        return yaml_p
+    if json_p.is_file():
+        return json_p
+    return yaml_p
+
+
+def _runner_env_path(base: Path) -> Path:
+    explicit = os.environ.get("HOST_OPS_RUNNER_ENV", "").strip()
+    return Path(explicit).resolve() if explicit else (base / "runner.env")
+
+
+def _emit(payload: Dict[str, Any], exit_code: int = 0) -> int:
+    sys.stdout.write(json.dumps(payload, ensure_ascii=False) + "\n")
+    sys.stdout.flush()
+    return exit_code
+
+
+def _err(code: str, message: str, extra: Optional[Dict[str, Any]] = None) -> int:
+    body: Dict[str, Any] = {"ok": False, "error_code": code, "error": message}
+    if extra:
+        body.update(extra)
+    return _emit(body, exit_code=1)
+
+
+def _strip_yaml_comment(line: str) -> str:
+    in_s = False
+    in_d = False
+    esc = False
+    for idx, ch in enumerate(line):
+        if esc:
+            esc = False
+            continue
+        if ch == "\\" and in_d:
+            esc = True
+            continue
+        if ch == "'" and not in_d:
+            in_s = not in_s
+        elif ch == '"' and not in_s:
+            in_d = not in_d
+        elif ch == "#" and not in_s and not in_d and (idx == 0 or line[idx - 1].isspace()):
+            return line[:idx].rstrip()
+    return line.rstrip()
+
+
+def _parse_yaml_scalar(raw: str) -> Any:
+    val = raw.strip()
+    if val == "[]":
+        return []
+    if val == "{}":
+        return {}
+    if (val.startswith('"') and val.endswith('"')) or (val.startswith("'") and val.endswith("'")):
+        if val.startswith('"'):
+            try:
+                return json.loads(val)
+            except Exception:
+                return val[1:-1]
+        return val[1:-1].replace("''", "'")
+    low = val.lower()
+    if low == "true":
+        return True
+    if low == "false":
+        return False
+    if low in ("null", "~"):
+        return None
+    if re.fullmatch(r"-?[0-9]+", val):
+        return int(val)
+    return val
+
+
+def _split_flow_items(inner: str) -> List[str]:
+    parts: List[str] = []
+    buf: List[str] = []
+    depth = 0
+    in_s = False
+    in_d = False
+    esc = False
+    for ch in inner:
+        if esc:
+            buf.append(ch)
+            esc = False
+            continue
+        if ch == "\\" and in_d:
+            buf.append(ch)
+            esc = True
+            continue
+        if ch == "'" and not in_d:
+            in_s = not in_s
+            buf.append(ch)
+        elif ch == '"' and not in_s:
+            in_d = not in_d
+            buf.append(ch)
+        elif not in_s and not in_d and ch in "[{":
+            depth += 1
+            buf.append(ch)
+        elif not in_s and not in_d and ch in "]}":
+            depth = max(0, depth - 1)
+            buf.append(ch)
+        elif ch == "," and depth == 0 and not in_s and not in_d:
+            parts.append("".join(buf).strip())
+            buf = []
+        else:
+            buf.append(ch)
+    tail = "".join(buf).strip()
+    if tail:
+        parts.append(tail)
+    return parts
+
+
+def _parse_flow_value(raw: str) -> Any:
+    val = raw.strip()
+    if val.startswith("[") and val.endswith("]"):
+        inner = val[1:-1].strip()
+        return [_parse_flow_value(p) for p in _split_flow_items(inner)] if inner else []
+    if val.startswith("{") and val.endswith("}"):
+        inner = val[1:-1].strip()
+        out: Dict[str, Any] = {}
+        for item in _split_flow_items(inner):
+            in_s = False
+            in_d = False
+            esc = False
+            split_at = -1
+            for i, ch in enumerate(item):
+                if esc:
+                    esc = False
+                    continue
+                if ch == "\\" and in_d:
+                    esc = True
+                    continue
+                if ch == "'" and not in_d:
+                    in_s = not in_s
+                elif ch == '"' and not in_s:
+                    in_d = not in_d
+                elif ch == ":" and not in_s and not in_d:
+                    split_at = i
+                    break
+            if split_at > 0:
+                k = str(_parse_yaml_scalar(item[:split_at]))
+                out[k] = _parse_flow_value(item[split_at + 1:])
+        return out
+    return _parse_yaml_scalar(val)
+
+
+def _parse_simple_yaml(text: str) -> Dict[str, Any]:
+    lines: List[Tuple[int, str]] = []
+    for raw in text.splitlines():
+        cleaned = _strip_yaml_comment(raw)
+        if not cleaned.strip():
+            continue
+        indent = len(cleaned) - len(cleaned.lstrip(" "))
+        lines.append((indent, cleaned.strip()))
+
+    root: Dict[str, Any] = {}
+    cur_list_key: Optional[str] = None
+    cur_item: Optional[Dict[str, Any]] = None
+    cur_sub_list_key: Optional[str] = None
+    item_indent = -1
+    sub_indent = -1
+
+    for indent, content in lines:
+        if indent == 0 and not content.startswith("- "):
+            cur_item = None
+            cur_sub_list_key = None
+            if ":" in content:
+                k, v = content.split(":", 1)
+                key = k.strip()
+                if v.strip():
+                    root[key] = _parse_flow_value(v)
+                    cur_list_key = None
+                else:
+                    root[key] = []
+                    cur_list_key = key
+            continue
+
+        if cur_list_key is not None and content.startswith("- "):
+            rest = content[2:].strip()
+            if cur_sub_list_key is not None and indent >= sub_indent and cur_item is not None:
+                cur_item[cur_sub_list_key].append(_parse_flow_value(rest))
+                continue
+            cur_sub_list_key = None
+            item_indent = indent
+            if rest.startswith("{") and rest.endswith("}"):
+                obj = _parse_flow_value(rest)
+                root[cur_list_key].append(obj)
+                cur_item = obj if isinstance(obj, dict) else None
+            elif ":" in rest:
+                k, v = rest.split(":", 1)
+                cur_item = {k.strip(): _parse_flow_value(v)} if v.strip() else {k.strip(): []}
+                root[cur_list_key].append(cur_item)
+            else:
+                root[cur_list_key].append(_parse_flow_value(rest))
+                cur_item = None
+            continue
+
+        if cur_item is not None and indent > item_indent and ":" in content:
+            k, v = content.split(":", 1)
+            key = k.strip()
+            if v.strip():
+                cur_item[key] = _parse_flow_value(v)
+                cur_sub_list_key = None
+            else:
+                cur_item[key] = []
+                cur_sub_list_key = key
+                sub_indent = indent + 1
+    return root
+
+
+def _load_catalog(path: Path) -> Dict[str, Any]:
+    if not path.is_file():
+        raise FileNotFoundError(f"catalog not found: {path}")
+    raw = path.read_text(encoding="utf-8")
+    if path.suffix.lower() == ".json":
+        data = json.loads(raw)
+    else:
+        try:
+            import yaml  # type: ignore
+
+            data = yaml.safe_load(raw)
+        except ImportError:
+            data = _parse_simple_yaml(raw)
+    if not isinstance(data, dict) or not isinstance(data.get("actions"), list):
+        raise ValueError("catalog must be a mapping with an 'actions' list")
+    return data
+
+
+FORBIDDEN_BINARIES: Set[str] = {
+    "sh", "bash", "zsh", "dash", "ash", "csh", "ksh", "fish",
+    "rm", "rmdir", "mkfs", "mkfs.ext4", "mkfs.xfs", "dd", "fdisk", "parted",
+    "reboot", "shutdown", "poweroff", "halt", "init", "telinit",
+    "iptables", "nft", "visudo", "passwd", "usermod", "userdel", "deluser",
+    "chmod", "chown", "curl", "wget", "socat",
+}
+SENSITIVE_PATH_PATTERNS = (
+    "/etc/shadow", "/etc/gshadow", "/etc/sudoers", "/root/.ssh", "/.ssh/",
+    "id_rsa", "id_ed25519", "id_ecdsa", ".pem", ".key", "runner.env",
+)
+
+
+def _validate_argv_template(argv: Any, label: str) -> List[str]:
+    if not isinstance(argv, list) or not argv or not all(isinstance(x, str) and x and "\x00" not in x for x in argv):
+        raise ValueError(f"{label}: argv must be a non-empty list of strings")
+    bin_name = PurePosixPath(argv[0]).name.lower()
+    sub_bin = ""
+    if bin_name == "nice" and len(argv) >= 4:
+        sub_bin = PurePosixPath(argv[3]).name.lower()
+    elif bin_name == "timeout" and len(argv) >= 3:
+        sub_bin = PurePosixPath(argv[2]).name.lower()
+    eff_bin = sub_bin or bin_name
+    if bin_name in FORBIDDEN_BINARIES or eff_bin in FORBIDDEN_BINARIES:
+        raise ValueError(f"{label}: binary '{eff_bin}' is forbidden by security policy")
+    if eff_bin in ("nc", "ncat"):
+        flags = set(argv)
+        if not ({"-z", "-vz", "-zv"} & flags) or ({"-l", "-e", "-c", "--exec", "--sh-exec"} & flags):
+            raise ValueError(f"{label}: nc/ncat is only permitted in zero-I/O port-check mode (-z/-vz)")
+    return list(argv)
+
+
+def _normalize_action(raw: Any) -> Dict[str, Any]:
+    if not isinstance(raw, dict):
+        raise ValueError("action entry must be an object")
+    aid = str(raw.get("id") or "").strip()
+    if not ACTION_ID_RE.fullmatch(aid):
+        raise ValueError(f"invalid action id: {aid!r}")
+    mode = str(raw.get("mode") or "readonly").strip()
+    if mode not in ("readonly", "mutation"):
+        raise ValueError(f"{aid}: invalid mode {mode!r}")
+    approval = str(raw.get("approval_mode") or ("none" if mode == "readonly" else "approval")).strip()
+    if approval not in ("none", "confirm", "approval"):
+        raise ValueError(f"{aid}: invalid approval_mode {approval!r}")
+    if mode == "mutation" and approval == "none":
+        raise ValueError(f"{aid}: mutation action cannot use approval_mode=none")
+    max_targets = int(raw.get("max_targets", 10))
+    timeout_seconds = int(raw.get("timeout_seconds", 20))
+    if not (1 <= max_targets <= 50) or not (1 <= timeout_seconds <= 300):
+        raise ValueError(f"{aid}: max_targets/timeout_seconds out of range")
+
+    builtin = str(raw.get("builtin") or "").strip()
+    steps_out: List[Dict[str, Any]] = []
+    if builtin:
+        if builtin not in HOST_BUILTIN_HANDLERS:
+            raise ValueError(f"{aid}: unsupported builtin handler {builtin!r}")
+    elif raw.get("steps"):
+        if not isinstance(raw["steps"], list):
+            raise ValueError(f"{aid}: steps must be a list")
+        for idx, st in enumerate(raw["steps"]):
+            if not isinstance(st, dict):
+                raise ValueError(f"{aid}: step[{idx}] must be an object")
+            sname = str(st.get("name") or f"STEP_{idx + 1}").strip().upper()
+            entry: Dict[str, Any] = {
+                "name": sname,
+                "argv": _validate_argv_template(st.get("argv"), f"{aid}.{sname}"),
+                "ok_exit_codes": [int(c) for c in (st.get("ok_exit_codes") or [0])],
+                "postprocess": st.get("postprocess") if isinstance(st.get("postprocess"), dict) else {},
+            }
+            if st.get("fallback_argv"):
+                entry["fallback_argv"] = _validate_argv_template(st["fallback_argv"], f"{aid}.{sname}.fallback")
+            steps_out.append(entry)
+    elif raw.get("argv"):
+        entry = {
+            "name": "OUTPUT",
+            "argv": _validate_argv_template(raw.get("argv"), aid),
+            "ok_exit_codes": [int(c) for c in (raw.get("ok_exit_codes") or [0])],
+            "postprocess": raw.get("postprocess") if isinstance(raw.get("postprocess"), dict) else {},
+        }
+        if raw.get("fallback_argv"):
+            entry["fallback_argv"] = _validate_argv_template(raw["fallback_argv"], f"{aid}.fallback")
+        steps_out.append(entry)
+    else:
+        raise ValueError(f"{aid}: must define 'argv', 'steps', or 'builtin'")
+
+    preview_cmds = [str(x) for x in (raw.get("preview_commands") or []) if str(x).strip()]
+    params_out: List[Dict[str, Any]] = []
+    for p in (raw.get("params") or []):
+        if not isinstance(p, dict) or not PARAM_KEY_RE.fullmatch(str(p.get("key") or "")):
+            raise ValueError(f"{aid}: invalid param definition")
+        ptype = str(p.get("type") or "string")
+        if ptype not in ("string", "integer", "path", "username"):
+            raise ValueError(f"{aid}: unsupported param type {ptype!r}")
+        params_out.append(dict(p))
+
+    return {
+        "id": aid,
+        "name": str(raw.get("name") or aid),
+        "description": str(raw.get("description") or ""),
+        "mode": mode,
+        "approval_mode": approval,
+        "runner": "builtin" if builtin else "cmd_policy",
+        "builtin": builtin,
+        "supports_preview_diff": bool(raw.get("supports_preview_diff", False)),
+        "preview_commands": preview_cmds,
+        "max_targets": max_targets,
+        "timeout_seconds": timeout_seconds,
+        "params": params_out,
+        "steps": steps_out,
+    }
+
+
+def _load_runner_env(path: Path) -> Tuple[Optional[Dict[str, str]], Optional[str]]:
+    if not path.is_file():
+        return None, "runner_env_missing"
+    mode = stat.S_IMODE(path.stat().st_mode)
+    if mode != 0o600:
+        return None, f"runner_env_mode_invalid: expected 0600, got {oct(mode)}"
+    values: Dict[str, str] = {}
+    for raw in path.read_text(encoding="utf-8").splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        k, v = line.split("=", 1)
+        k = k.strip()
+        v = v.strip()
+        if len(v) >= 2 and ((v[0] == v[-1] == '"') or (v[0] == v[-1] == "'")):
+            v = v[1:-1]
+        values[k] = v
+    return values, None
+
+
+def _self_ips() -> Set[str]:
+    override = os.environ.get("HOST_OPS_SELF_IPS", "").strip()
+    if override:
+        return {x.strip() for x in override.split(",") if x.strip()}
+    ips: Set[str] = {"127.0.0.1"}
+    try:
+        out = subprocess.check_output(["hostname", "-I"], stderr=subprocess.DEVNULL, text=True, timeout=3)
+        for tok in out.split():
+            try:
+                ips.add(str(ipaddress.IPv4Address(tok.strip())))
+            except ValueError:
+                pass
+    except Exception:
+        pass
+    try:
+        for info in socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET):
+            ips.add(str(info[4][0]))
+    except Exception:
+        pass
+    return ips
+
+
+def _validate_targets(targets: Any, max_targets: int) -> List[str]:
+    if not isinstance(targets, list) or not targets:
+        raise ValueError("targets must be a non-empty list of IPv4 addresses")
+    blocked_self = _self_ips()
+    cleaned: List[str] = []
+    seen: Set[str] = set()
+    for raw in targets:
+        if not isinstance(raw, str):
+            raise ValueError(f"invalid target IP: {raw!r}")
+        try:
+            ip = ipaddress.IPv4Address(raw.strip())
+        except ValueError as exc:
+            raise ValueError(f"invalid IPv4 address: {raw!r}") from exc
+        ip_str = str(ip)
+        if ip.is_loopback or ip.is_multicast or ip.is_link_local or ip.is_unspecified or ip.is_reserved or ip_str == "255.255.255.255":
+            raise ValueError(f"forbidden IP address: {ip_str}")
+        if ip_str in blocked_self:
+            raise ValueError(f"bastion self IP is forbidden: {ip_str}")
+        if ip_str not in seen:
+            seen.add(ip_str)
+            cleaned.append(ip_str)
+    if len(cleaned) > max_targets:
+        raise ValueError(f"too many targets: {len(cleaned)} > max_targets({max_targets})")
+    return cleaned
+
+
+def _validate_params(raw_params: Any, schema: List[Dict[str, Any]]) -> Dict[str, Any]:
+    if raw_params is None:
+        raw_params = {}
+    if not isinstance(raw_params, dict):
+        raise ValueError("params must be a JSON object")
+    by_key = {str(p["key"]): p for p in schema}
+    for k in raw_params:
+        if k not in by_key:
+            raise ValueError(f"unexpected parameter: {k}")
+
+    validated: Dict[str, Any] = {}
+    for p in schema:
+        k = str(p["key"])
+        val = raw_params.get(k)
+        if val is None or val == "":
+            if "default" in p and p["default"] is not None:
+                val = p["default"]
+            elif p.get("required"):
+                raise ValueError(f"missing required parameter: {k}")
+            else:
+                continue
+        ptype = str(p.get("type") or "string")
+        if ptype == "integer":
+            if isinstance(val, bool) or not isinstance(val, int):
+                raise ValueError(f"param {k} must be an integer")
+            if "min" in p and val < int(p["min"]):
+                raise ValueError(f"param {k} below min {p['min']}")
+            if "max" in p and val > int(p["max"]):
+                raise ValueError(f"param {k} above max {p['max']}")
+            validated[k] = val
+        elif ptype == "path":
+            if not isinstance(val, str) or "\x00" in val or "\n" in val or "\r" in val:
+                raise ValueError(f"param {k} contains forbidden control chars")
+            if not SAFE_PATH_RE.fullmatch(val) or ".." in PurePosixPath(val).parts:
+                raise ValueError(f"param {k} is not a safe absolute path")
+            low = val.lower()
+            if any(pat in low for pat in SENSITIVE_PATH_PATTERNS):
+                raise ValueError(f"param {k} references a protected sensitive path")
+            prefixes = p.get("allowed_prefixes")
+            if isinstance(prefixes, list) and prefixes:
+                if not any(val == pref.rstrip("/") or val.startswith(pref) for pref in prefixes):
+                    raise ValueError(f"param {k} must start with one of {prefixes}")
+            validated[k] = val
+        elif ptype == "username":
+            if not isinstance(val, str) or "\x00" in val or "\n" in val or "\r" in val:
+                raise ValueError(f"param {k} invalid username")
+            pat = re.compile(str(p.get("pattern") or DEFAULT_USERNAME_RE.pattern))
+            if not pat.fullmatch(val):
+                raise ValueError(f"param {k} does not match username format")
+            if val.lower() in RESERVED_USERNAMES:
+                raise ValueError(f"param {k} '{val}' is a reserved system username")
+            validated[k] = val
+        else:
+            if not isinstance(val, str) or "\x00" in val or "\n" in val or "\r" in val:
+                raise ValueError(f"param {k} must be a single-line string")
+            if p.get("enum") and val not in p["enum"]:
+                raise ValueError(f"param {k} must be one of {p['enum']}")
+            if p.get("pattern") and not re.fullmatch(str(p["pattern"]), val):
+                raise ValueError(f"param {k} failed pattern validation")
+            validated[k] = val
+    return validated
+
+
+TOKEN_RE = re.compile(r"\{\{([A-Za-z0-9_:]+)\}\}")
+HOST_BUILTIN_HANDLERS = ("hosts_inspect", "hosts_config", "nfs_mount", "useradd_app")
+
+
+def _action_uses_env(action: Dict[str, Any]) -> bool:
+    for st in action["steps"]:
+        for key in ("argv", "fallback_argv"):
+            for tok in st.get(key) or []:
+                if "{{ENV:" in tok:
+                    return True
+    for tok in action.get("preview_commands") or []:
+        if "{{ENV:" in tok:
+            return True
+    return False
+
+
+def _render_argv(
+    template: List[str], params: Dict[str, Any], env_vars: Dict[str, str]
+) -> Tuple[List[str], str]:
+    rendered: List[str] = []
+    preview: List[str] = []
+    for tok in template:
+        def _sub(match: Any, redact: bool = False) -> str:
+            ref = match.group(1)
+            if ref.startswith("ENV:"):
+                env_key = ref[4:]
+                if redact:
+                    return f"[ENV:{env_key}]"
+                val = env_vars.get(env_key, "")
+                if not val or "REPLACE_WITH_REAL" in val:
+                    raise ValueError(f"runner.env missing or placeholder value for {env_key}")
+                if env_key == "HOST_OPS_USER_PASSWORD_HASH" and not HASH_PREFIX_RE.fullmatch(val):
+                    raise ValueError("HOST_OPS_USER_PASSWORD_HASH must be a valid SHA-512/SHA-256 crypt hash")
+                return val
+            if ref not in params:
+                raise ValueError(f"unresolved template variable: {ref}")
+            return str(params[ref])
+
+        rendered.append(TOKEN_RE.sub(lambda m: _sub(m, False), tok))
+        preview.append(TOKEN_RE.sub(lambda m: _sub(m, True), tok))
+    return rendered, " ".join(preview)
+
+
+def _format_size_bytes(num_bytes: int) -> str:
+    if num_bytes >= 1024 ** 3:
+        return f"{num_bytes / (1024 ** 3):.2f}GB"
+    if num_bytes >= 1024 ** 2:
+        return f"{num_bytes / (1024 ** 2):.1f}MB"
+    if num_bytes >= 1024:
+        return f"{num_bytes / 1024:.1f}KB"
+    return f"{num_bytes}B"
+
+
+def _apply_postprocess(text: str, spec: Dict[str, Any], params: Dict[str, Any], stderr: str = "") -> str:
+    if not spec:
+        return text.strip()
+    if spec.get("tcp_probe_status"):
+        combined = "\n".join(p for p in (text.strip(), stderr.strip()) if p).strip()
+        low = combined.lower()
+        if "connected to " in low or "succeeded!" in low or " open" in low:
+            status = "PORT_OPEN"
+        elif "connection refused" in low or "refused" in low:
+            status = "PORT_REFUSED"
+        elif "name or service not known" in low or "temporary failure in name resolution" in low or "unknown host" in low:
+            status = "DNS_FAILED"
+        else:
+            status = "PORT_TIMEOUT"
+        lines = combined.splitlines()
+        if "head_lines" in spec:
+            lines = lines[: int(spec["head_lines"])]
+        body = "\n".join(lines).strip()
+        return f"STATUS: {status}\n{body}" if body else f"STATUS: {status}"
+    if not text.strip():
+        return text.strip()
+    lines = text.splitlines()
+    port_key = spec.get("filter_port_param")
+    if port_key and params.get(str(port_key)) is not None:
+        port_s = f":{params[str(port_key)]}"
+        header = lines[:1]
+        matched = [ln for ln in lines[1:] if any(tok.endswith(port_s) for tok in ln.split())]
+        lines = header + matched
+    if "sort_kb_desc_top" in spec:
+        top_n = int(spec["sort_kb_desc_top"])
+        parsed_kb: List[Tuple[int, str]] = []
+        for ln in lines:
+            parts = ln.strip().split(None, 1)
+            if len(parts) == 2 and parts[0].isdigit():
+                parsed_kb.append((int(parts[0]), parts[1]))
+        parsed_kb.sort(key=lambda x: x[0], reverse=True)
+        return "\n".join(f"{_format_size_bytes(kb * 1024):>10}  {p}" for kb, p in parsed_kb[:top_n])
+    if "sort_bytes_desc_top" in spec:
+        top_n = int(spec["sort_bytes_desc_top"])
+        parsed_b: List[Tuple[int, str]] = []
+        for ln in lines:
+            parts = ln.strip().split(None, 1)
+            if len(parts) == 2 and parts[0].isdigit():
+                parsed_b.append((int(parts[0]), parts[1]))
+        parsed_b.sort(key=lambda x: x[0], reverse=True)
+        return "\n".join(f"{_format_size_bytes(b):>10}  {p}" for b, p in parsed_b[:top_n])
+    if "head_lines" in spec:
+        lines = lines[: int(spec["head_lines"])]
+    return "\n".join(lines).strip()
+
+
+def _ssh_bin() -> str:
+    explicit = os.environ.get("HOST_OPS_SSH_BIN", "").strip()
+    if explicit:
+        return explicit
+    return shutil.which("ssh") or "/usr/bin/ssh"
+
+
+def _run_ssh_argv(ip: str, argv: List[str], timeout_seconds: int) -> Tuple[int, str, str]:
+    remote_cmd = " ".join(shlex.quote(tok) for tok in argv)
+    cmd = [
+        _ssh_bin(),
+        "-o", "BatchMode=yes",
+        "-o", "ConnectTimeout=5",
+        "-o", "StrictHostKeyChecking=no",
+        "-o", "LogLevel=ERROR",
+        f"root@{ip}",
+        remote_cmd,
+    ]
+    proc = subprocess.run(
+        cmd,
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        timeout=timeout_seconds,
+    )
+    return proc.returncode, proc.stdout or "", proc.stderr or ""
+
+
+def _execute_on_host(
+    ip: str, action: Dict[str, Any], params: Dict[str, Any], env_vars: Dict[str, str]
+) -> Dict[str, Any]:
+    started = time.monotonic()
+    sections: Dict[str, str] = {}
+    previews: List[str] = []
+    ok = True
+    err_msg = ""
+    timeout_s = int(action["timeout_seconds"])
+
+    for st in action["steps"]:
+        try:
+            rendered, preview_str = _render_argv(st["argv"], params, env_vars)
+            previews.append(preview_str)
+            rc, out, err = _run_ssh_argv(ip, rendered, timeout_s)
+            ok_codes = st.get("ok_exit_codes") or [0]
+            if rc not in ok_codes and st.get("fallback_argv"):
+                fb_rendered, fb_preview = _render_argv(st["fallback_argv"], params, env_vars)
+                previews.append(f"fallback: {fb_preview}")
+                rc, out, err = _run_ssh_argv(ip, fb_rendered, timeout_s)
+            processed = _apply_postprocess(out, st.get("postprocess") or {}, params, err)
+            if not processed and err.strip():
+                processed = err.strip()
+            sections[st["name"]] = processed[:MAX_OUTPUT_CHARS]
+            if rc not in ok_codes:
+                ok = False
+                err_msg = (err.strip() or out.strip() or f"exit_code={rc}")[:400]
+                break
+        except subprocess.TimeoutExpired:
+            ok = False
+            err_msg = f"step {st['name']} timed out after {timeout_s}s"
+            sections[st["name"]] = err_msg
+            break
+        except Exception as exc:
+            ok = False
+            err_msg = str(exc)[:400]
+            sections[st["name"]] = err_msg
+            break
+
+    elapsed_ms = int((time.monotonic() - started) * 1000)
+    raw_combined = "\n\n".join(f"[{k}]\n{v}" for k, v in sections.items())[:MAX_OUTPUT_CHARS]
+    return {
+        "host": ip,
+        "ok": ok,
+        "duration_ms": elapsed_ms,
+        "summary": err_msg if not ok else "执行成功",
+        "commands": previews,
+        "sections": sections,
+        "raw": raw_combined,
+    }
+
+
+def _load_normalized_catalog(base: Path) -> Tuple[int, List[Dict[str, Any]]]:
+    raw = _load_catalog(_catalog_path(base))
+    actions = [_normalize_action(item) for item in raw["actions"]]
+    seen: Set[str] = set()
+    for a in actions:
+        if a["id"] in seen:
+            raise ValueError(f"duplicate action id: {a['id']}")
+        seen.add(a["id"])
+    return int(raw.get("schema_version", 1)), actions
+
+
+def _public_action(a: Dict[str, Any]) -> Dict[str, Any]:
+    cmd_tpls = list(a.get("preview_commands") or [])
+    if not cmd_tpls:
+        cmd_tpls = [" ".join(st["argv"]) for st in a["steps"]]
+    return {
+        "id": a["id"],
+        "name": a["name"],
+        "description": a["description"],
+        "mode": a["mode"],
+        "approval_mode": a["approval_mode"],
+        "runner": a["runner"],
+        "supports_preview_diff": bool(a.get("supports_preview_diff", False)),
+        "max_targets": a["max_targets"],
+        "timeout_seconds": a["timeout_seconds"],
+        "params": a["params"],
+        "command_templates": cmd_tpls,
+    }
+
+
+def _handle_health(base: Path) -> int:
+    ssh_p = _ssh_bin()
+    ssh_ok = bool(shutil.which(ssh_p) or Path(ssh_p).is_file())
+    cat_p = _catalog_path(base)
+    env_p = _runner_env_path(base)
+    checks: Dict[str, Any] = {
+        "wrapper_version": WRAPPER_VERSION,
+        "python_version": sys.version.split()[0],
+        "ssh_bin": ssh_p,
+        "ssh_ok": ssh_ok,
+        "catalog_path": str(cat_p),
+        "runner_env_path": str(env_p),
+    }
+    try:
+        schema_ver, actions = _load_normalized_catalog(base)
+        checks["catalog_ok"] = True
+        checks["schema_version"] = schema_ver
+        checks["actions_count"] = len(actions)
+    except Exception as exc:
+        checks["catalog_ok"] = False
+        checks["catalog_error"] = str(exc)
+
+    env_vars, env_err = _load_runner_env(env_p)
+    if env_err:
+        checks["runner_env_ok"] = False
+        checks["runner_env_error"] = env_err
+    else:
+        assert env_vars is not None
+        pwd_hash = env_vars.get("HOST_OPS_USER_PASSWORD_HASH", "")
+        ntp_srv = env_vars.get("HOST_OPS_NTP_SERVER", "")
+        checks["runner_env_ok"] = True
+        checks["password_hash_configured"] = bool(HASH_PREFIX_RE.fullmatch(pwd_hash) and "REPLACE_WITH_REAL" not in pwd_hash)
+        checks["ntp_server_configured"] = bool(ntp_srv and "example" not in ntp_srv)
+
+    overall_ok = bool(checks["ssh_ok"] and checks["catalog_ok"] and checks["runner_env_ok"])
+    return _emit({"ok": overall_ok, "status": "ok" if overall_ok else "error", "checks": checks}, 0 if overall_ok else 1)
+
+
+_NGINX_REMOTE_PY = r'''
+from __future__ import print_function
+import glob, grp, hashlib, io, json, os, pwd, re, shlex, shutil, stat, subprocess, sys, tempfile
+
+PY2 = sys.version_info[0] < 3
+TEXT_TYPE = unicode if PY2 else str  # noqa: F821
+SENSITIVE = ("/etc/shadow", "/etc/gshadow", "/etc/sudoers", "/.ssh/", "id_rsa", ".key")
+INC_RE = re.compile(r'(?:^|[;\s{}])include\s+("([^"\n]+)"|\'([^\'\n]+)\'|([^;\s#{}]+))\s*;', re.MULTILINE)
+USER_RE = re.compile(r'^\s*user\s+([^;\s#]+)', re.MULTILINE)
+MAX_CONF_FILES = 300
+MAX_INCLUDE_DEPTH = 8
+MAX_CONF_BYTES = 1048576
+
+def _strip_nginx_comments(txt):
+    out = []
+    for ln in txt.splitlines(True):
+        in_q = None
+        res = []
+        i = 0
+        n = len(ln)
+        while i < n:
+            ch = ln[i]
+            if in_q:
+                res.append(ch)
+                if ch == "\\" and i + 1 < n:
+                    res.append(ln[i + 1])
+                    i += 2
+                    continue
+                if ch == in_q:
+                    in_q = None
+            else:
+                if ch in ("'", '"'):
+                    in_q = ch
+                    res.append(ch)
+                elif ch == "#":
+                    if ln.endswith("\n"):
+                        res.append("\n")
+                    break
+                else:
+                    res.append(ch)
+            i += 1
+        out.append("".join(res))
+    return "".join(out)
+
+def _iter_includes(txt):
+    cleaned = _strip_nginx_comments(txt)
+    pats = []
+    for m in INC_RE.finditer(cleaned):
+        pat = (m.group(2) or m.group(3) or m.group(4) or "").strip()
+        if pat:
+            pats.append(pat)
+    return pats
+
+def _to_text(v):
+    if v is None:
+        return u""
+    if isinstance(v, bytes):
+        return v.decode("utf-8", "replace")
+    return TEXT_TYPE(v)
+
+def _read_bytes(p):
+    with open(p, "rb") as fh:
+        return fh.read()
+
+def _read_text(p):
+    return _read_bytes(p).decode("utf-8", "replace")
+
+def _write_bytes(p, data):
+    with open(p, "wb") as fh:
+        fh.write(data)
+
+def _write_text(p, text):
+    with io.open(p, "w", encoding="utf-8") as fh:
+        fh.write(_to_text(text))
+
+def _makedirs(p):
+    if p and not os.path.isdir(p):
+        try:
+            os.makedirs(p)
+        except OSError:
+            if not os.path.isdir(p):
+                raise
+
+def _which(cmd):
+    if not cmd:
+        return ""
+    if os.path.sep in cmd:
+        return cmd if (os.path.isfile(cmd) and os.access(cmd, os.X_OK)) else ""
+    for d in os.environ.get("PATH", "/usr/sbin:/usr/bin:/sbin:/bin").split(os.pathsep):
+        cand = os.path.join(d, cmd)
+        if os.path.isfile(cand) and os.access(cand, os.X_OK):
+            return cand
+    return ""
+
+def safe_path(p):
+    p = _to_text(p).strip()
+    parts = [x for x in p.split("/") if x]
+    if not p.startswith("/") or ".." in parts or any(c in p for c in ("\x00", "\n", "\r")):
+        raise ValueError("illegal path: %s" % p)
+    low = p.lower()
+    if any(s in low for s in SENSITIVE):
+        raise ValueError("sensitive path blocked: %s" % p)
+    return os.path.normpath(p)
+
+def sha256_file(p):
+    return hashlib.sha256(_read_bytes(p)).hexdigest()
+
+def _find_bin_from_conf_ancestors(conf_path):
+    cands = []
+    if not conf_path:
+        return cands
+    cur = os.path.dirname(os.path.normpath(conf_path))
+    for _ in range(4):
+        if not cur or cur == "/":
+            break
+        for rel in ("sbin/nginx", "bin/nginx", "nginx", "nginx/sbin/nginx", "nginx/bin/nginx"):
+            cands.append(os.path.join(cur, rel))
+        parent = os.path.dirname(cur)
+        if parent == cur:
+            break
+        cur = parent
+    return cands
+
+def _find_bin_from_master(conf_path):
+    if not conf_path:
+        return []
+    cands = []
+    try:
+        master = detect_master_process(conf_path, "")
+        if master:
+            exe_link = "/proc/%d/exe" % int(master["pid"])
+            if os.path.exists(exe_link):
+                real_exe = os.path.realpath(exe_link)
+                if real_exe:
+                    cands.append(real_exe)
+            args_str = _to_text(master.get("args") or "")
+            idx = args_str.find("nginx: master process")
+            if idx >= 0:
+                rest = args_str[idx + len("nginx: master process"):].strip().split()
+                if rest and rest[0].startswith("/"):
+                    cands.append(rest[0])
+    except Exception:
+        pass
+    return cands
+
+def find_nginx_bin(explicit="", conf_path=""):
+    cands = [explicit] if explicit else []
+    cands += _find_bin_from_master(conf_path)
+    cands += _find_bin_from_conf_ancestors(conf_path)
+    cands += [_which("nginx"), "/usr/sbin/nginx", "/usr/local/nginx/sbin/nginx", "/usr/local/openresty/nginx/sbin/nginx"]
+    seen = set()
+    for c in cands:
+        if not c or c in seen:
+            continue
+        seen.add(c)
+        if os.path.isfile(c) and os.access(c, os.X_OK):
+            return c
+    raise RuntimeError("nginx binary not found (searched master process, conf ancestors, PATH)")
+
+def run_cmd(argv, timeout=20, env=None):
+    kw = {}
+    if env is not None:
+        kw["env"] = env
+    if sys.version_info >= (3, 9):
+        proc = subprocess.run(argv, capture_output=True, text=True, timeout=timeout, **kw)
+        return proc.returncode, (_to_text(proc.stdout) + u"\n" + _to_text(proc.stderr)).strip()
+    proc = subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE, **kw)
+    out, err = proc.communicate()
+    return proc.returncode, (_to_text(out) + u"\n" + _to_text(err)).strip()
+
+def _to_env_str(val):
+    if PY2:
+        return val.encode("utf-8", "replace") if isinstance(val, TEXT_TYPE) else str(val)
+    if isinstance(val, bytes):
+        return val.decode("utf-8", "replace")
+    return str(val)
+
+def _merge_colon_path(primary, secondary):
+    out = []
+    seen = set()
+    for raw in (primary, secondary):
+        if not raw:
+            continue
+        for item in _to_env_str(raw).split(":"):
+            item = item.strip()
+            if item and item not in seen:
+                seen.add(item)
+                out.append(item)
+    return ":".join(out)
+
+def _user_extra_groups(username, gid):
+    groups = set([int(gid)])
+    if username:
+        try:
+            for g in grp.getgrall():
+                if username in g.gr_mem:
+                    groups.add(int(g.gr_gid))
+        except Exception:
+            pass
+    return sorted(groups)
+
+_ENV_KEY_RE = re.compile(r'^[A-Za-z_][A-Za-z0-9_]*$')
+_ENV_SKIP_KEYS = set(["_", "SHLVL", "PWD", "OLDPWD", "PS1", "PS2"])
+_NOLOGIN_SHELLS = set(["nologin", "false", "sync", "halt", "shutdown"])
+_USER_ENV_CACHE = {}
+
+def _parse_env_blob(raw_bytes):
+    parsed = {}
+    if not raw_bytes:
+        return parsed
+    sep = b"\x00" if (b"\x00" in raw_bytes) else b"\n"
+    for item in raw_bytes.split(sep):
+        if b"=" not in item:
+            continue
+        k_b, v_b = item.split(b"=", 1)
+        k = _to_env_str(k_b).strip()
+        if not k or k in _ENV_SKIP_KEYS or not _ENV_KEY_RE.match(k):
+            continue
+        parsed[k] = _to_env_str(v_b)
+    return parsed
+
+def _read_proc_environ(pid):
+    if not pid:
+        return {}
+    try:
+        pid_i = int(pid)
+        if pid_i <= 0:
+            return {}
+        with open("/proc/%d/environ" % pid_i, "rb") as fh:
+            return _parse_env_blob(fh.read())
+    except Exception:
+        return {}
+
+def _pick_login_shell(user_shell):
+    if user_shell and os.path.isfile(user_shell) and os.access(user_shell, os.X_OK):
+        if os.path.basename(user_shell) not in _NOLOGIN_SHELLS:
+            return user_shell
+    for cand in ("/bin/bash", "/usr/bin/bash", "/bin/sh"):
+        if os.path.isfile(cand) and os.access(cand, os.X_OK):
+            return cand
+    return ""
+
+def _load_user_login_env(uid, gid, uname, home_dir, user_shell, extra_g):
+    cache_key = (int(uid), str(home_dir or ""))
+    if cache_key in _USER_ENV_CACHE:
+        return dict(_USER_ENV_CACHE[cache_key])
+    shell = _pick_login_shell(user_shell)
+    if not shell:
+        _USER_ENV_CACHE[cache_key] = {}
+        return {}
+    drop_priv = (int(uid) != 0 and os.geteuid() == 0)
+    if int(uid) != os.geteuid() and not drop_priv:
+        _USER_ENV_CACHE[cache_key] = {}
+        return {}
+    base_env = {"PATH": os.environ.get("PATH", "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin")}
+    if uname:
+        base_env["USER"] = _to_env_str(uname)
+        base_env["LOGNAME"] = _to_env_str(uname)
+    if home_dir:
+        base_env["HOME"] = _to_env_str(home_dir)
+    base_env["SHELL"] = _to_env_str(shell)
+    probe_cmd = (
+        '[ -n "${BASH_VERSION:-}" ] && [ -r "$HOME/.bashrc" ] && . "$HOME/.bashrc" >/dev/null 2>&1; '
+        'printf "__DEVOPS_ENV_B__"; (env -0 2>/dev/null || env); printf "__DEVOPS_ENV_E__"'
+    )
+    argv = [shell, "-lc", probe_cmd]
+    res = {}
+    devnull = open(os.devnull, "rb")
+    try:
+        if sys.version_info >= (3, 9):
+            kw = {"stdin": devnull, "stdout": subprocess.PIPE, "stderr": subprocess.PIPE, "timeout": 5, "env": base_env}
+            if drop_priv:
+                kw.update({"user": int(uid), "group": int(gid), "extra_groups": extra_g})
+            proc = subprocess.run(argv, **kw)
+            raw_out = proc.stdout or b""
+        else:
+            kw = {"stdin": devnull, "stdout": subprocess.PIPE, "stderr": subprocess.PIPE, "env": base_env}
+            if drop_priv:
+                def _drop_env():
+                    try:
+                        os.setgroups(extra_g)
+                    except Exception:
+                        pass
+                    os.setgid(int(gid))
+                    os.setuid(int(uid))
+                kw["preexec_fn"] = _drop_env
+            proc = subprocess.Popen(argv, **kw)
+            raw_out, _ = proc.communicate()
+            raw_out = raw_out or b""
+        b_idx = raw_out.find(b"__DEVOPS_ENV_B__")
+        e_idx = raw_out.rfind(b"__DEVOPS_ENV_E__")
+        if b_idx >= 0 and e_idx > b_idx:
+            res = _parse_env_blob(raw_out[b_idx + len(b"__DEVOPS_ENV_B__"):e_idx])
+    except Exception:
+        res = {}
+    finally:
+        try:
+            devnull.close()
+        except Exception:
+            pass
+    _USER_ENV_CACHE[cache_key] = dict(res)
+    return res
+
+def _build_exec_env(exec_id):
+    uid = int(exec_id.get("uid", 0))
+    gid = int(exec_id.get("gid", 0))
+    uname = _to_text(exec_id.get("user") or "")
+    home_dir = ""
+    user_shell = ""
+    try:
+        pw = pwd.getpwuid(uid)
+        uname = uname or pw.pw_name
+        home_dir = pw.pw_dir
+        user_shell = pw.pw_shell
+    except KeyError:
+        pass
+    extra_g = _user_extra_groups(uname, gid)
+    env = dict(os.environ)
+    login_env = _load_user_login_env(uid, gid, uname, home_dir, user_shell, extra_g)
+    proc_env = _read_proc_environ(exec_id.get("pid"))
+    for layer in (login_env, proc_env):
+        for k, v in layer.items():
+            if k in ("LD_LIBRARY_PATH", "PATH"):
+                env[k] = _merge_colon_path(v, env.get(k, ""))
+            else:
+                env[k] = _to_env_str(v)
+    if uname:
+        env["USER"] = _to_env_str(uname)
+        env["LOGNAME"] = _to_env_str(uname)
+    if home_dir:
+        env["HOME"] = _to_env_str(home_dir)
+    return env, uid, gid, extra_g
+
+def run_cmd_as(argv, timeout=20, exec_id=None):
+    if not exec_id:
+        return run_cmd(argv, timeout=timeout)
+    env, uid, gid, extra_g = _build_exec_env(exec_id)
+    if uid != 0 and os.geteuid() == 0:
+        if sys.version_info >= (3, 9):
+            proc = subprocess.run(
+                argv, capture_output=True, text=True, timeout=timeout,
+                user=uid, group=gid, extra_groups=extra_g, env=env,
+            )
+            return proc.returncode, (_to_text(proc.stdout) + u"\n" + _to_text(proc.stderr)).strip()
+        def _drop():
+            try:
+                os.setgroups(extra_g)
+            except Exception:
+                pass
+            os.setgid(gid)
+            os.setuid(uid)
+        proc = subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env, preexec_fn=_drop)
+        out, err = proc.communicate()
+        return proc.returncode, (_to_text(out) + u"\n" + _to_text(err)).strip()
+    return run_cmd(argv, timeout=timeout, env=env)
+
+def _split_cmdline(s):
+    raw = _to_text(s)
+    try:
+        if PY2:
+            return [_to_text(x) for x in shlex.split(raw.encode("utf-8"))]
+        return shlex.split(raw)
+    except Exception:
+        return raw.split()
+
+def _read_proc_cwd(pid):
+    try:
+        pid_i = int(pid)
+        if pid_i > 0:
+            return os.readlink("/proc/%d/cwd" % pid_i)
+    except Exception:
+        pass
+    return ""
+
+def _parse_master_nginx_flags(master):
+    if not master:
+        return "", ""
+    args_str = _to_text(master.get("args") or "")
+    idx = args_str.find("nginx: master process")
+    if idx < 0:
+        return "", ""
+    tokens = _split_cmdline(args_str[idx + len("nginx: master process"):].strip())
+    raw_p = ""
+    raw_c = ""
+    i = 1
+    while i < len(tokens):
+        tok = tokens[i]
+        if tok == "-p" and i + 1 < len(tokens):
+            raw_p = tokens[i + 1]
+            i += 2
+        elif tok.startswith("-p") and len(tok) > 2:
+            raw_p = tok[2:]
+            i += 1
+        elif tok == "-c" and i + 1 < len(tokens):
+            raw_c = tokens[i + 1]
+            i += 2
+        elif tok.startswith("-c") and len(tok) > 2:
+            raw_c = tok[2:]
+            i += 1
+        elif tok in ("-g", "-e", "-s") and i + 1 < len(tokens):
+            i += 2
+        else:
+            i += 1
+    cwd = _read_proc_cwd(master.get("pid"))
+    abs_p = ""
+    if raw_p:
+        if raw_p.startswith("/"):
+            abs_p = os.path.normpath(raw_p)
+        elif cwd:
+            abs_p = os.path.normpath(os.path.join(cwd, raw_p))
+    abs_c = ""
+    if raw_c:
+        if raw_c.startswith("/"):
+            abs_c = os.path.normpath(raw_c)
+        elif abs_p:
+            abs_c = os.path.normpath(os.path.join(abs_p, raw_c))
+        elif cwd:
+            abs_c = os.path.normpath(os.path.join(cwd, raw_c))
+    return abs_p, abs_c
+
+def detect_master_process(cp, nbin=""):
+    rc, out = run_cmd(["ps", "-eo", "pid=,uid=,gid=,user=,args="], timeout=5)
+    if rc != 0:
+        return None
+    cp_norm = os.path.normpath(cp) if cp else ""
+    cp_real = os.path.realpath(cp) if os.path.exists(cp) else cp_norm
+    bin_real = os.path.realpath(nbin) if nbin and os.path.exists(nbin) else nbin
+    cands = []
+    for ln in out.splitlines():
+        parts = ln.strip().split(None, 4)
+        if len(parts) < 5 or "nginx: master process" not in parts[4]:
+            continue
+        try:
+            rec = {"pid": int(parts[0]), "uid": int(parts[1]), "gid": int(parts[2]), "user": parts[3], "args": parts[4]}
+        except ValueError:
+            continue
+        cands.append(rec)
+    for rec in cands:
+        if cp in rec["args"] or cp_real in rec["args"]:
+            return rec
+        _, master_c = _parse_master_nginx_flags(rec)
+        if master_c:
+            mc_real = os.path.realpath(master_c) if os.path.exists(master_c) else master_c
+            if master_c in (cp_norm, cp_real) or mc_real in (cp_norm, cp_real):
+                return rec
+    if bin_real:
+        matched = [r for r in cands if (nbin and nbin in r["args"]) or bin_real in r["args"]]
+        if len(matched) == 1:
+            return matched[0]
+    return cands[0] if len(cands) == 1 else None
+
+def detect_systemd_nginx_pid():
+    try:
+        rc, out = run_cmd(["systemctl", "show", "-p", "MainPID", "--value", "nginx"], timeout=5)
+        if rc == 0 and out.strip().isdigit():
+            pid = int(out.strip())
+            return pid if pid > 0 else None
+    except Exception:
+        pass
+    return None
+
+def resolve_exec_identity(cp, master=None):
+    if master is not None:
+        return {
+            "uid": int(master["uid"]),
+            "gid": int(master["gid"]),
+            "user": str(master["user"]),
+            "pid": int(master["pid"]),
+            "source": "master_process",
+        }
+    if os.path.isfile(cp):
+        st = os.stat(cp)
+        try:
+            uname = pwd.getpwuid(st.st_uid).pw_name
+        except KeyError:
+            uname = str(st.st_uid)
+        return {"uid": int(st.st_uid), "gid": int(st.st_gid), "user": uname, "source": "conf_owner"}
+    return {"uid": 0, "gid": 0, "user": "root", "source": "default"}
+
+CONF_HEADER_RE = re.compile(r'^#\s*configuration file\s+(.+):$', re.MULTILINE)
+PREFIX_RE = re.compile(r'--prefix=([^\s]+)')
+_SYSTEM_NGINX_ROOTS = set(["/", "/usr", "/usr/local", "/etc", "/var", "/opt", "/tmp"])
+_COMPILED_PREFIX_CACHE = {}
+
+def _format_prefix_arg(prefix):
+    p = _to_text(prefix or "").strip()
+    if not p:
+        return ""
+    p = os.path.normpath(p)
+    return "/" if p == "/" else (p + "/")
+
+def _nginx_cmd(nbin, args, prefix=""):
+    cmd = [nbin]
+    p_arg = _format_prefix_arg(prefix)
+    if p_arg:
+        cmd.extend(["-p", p_arg])
+    cmd.extend(args)
+    return cmd
+
+def _read_compiled_prefix(nbin, exec_id=None):
+    if not nbin:
+        return ""
+    ck = (nbin, int(exec_id["uid"]) if exec_id else -1)
+    if ck in _COMPILED_PREFIX_CACHE:
+        return _COMPILED_PREFIX_CACHE[ck]
+    prefix = ""
+    try:
+        _, vout = run_cmd_as([nbin, "-V"], timeout=5, exec_id=exec_id)
+        pm = PREFIX_RE.search(vout or "")
+        if pm:
+            prefix = os.path.normpath(pm.group(1).strip("'\""))
+    except Exception:
+        pass
+    _COMPILED_PREFIX_CACHE[ck] = prefix
+    return prefix
+
+def _infer_custom_prefix(cp, nbin=""):
+    cp_norm = os.path.normpath(cp) if cp else ""
+    if not cp_norm:
+        return ""
+    cdir = os.path.dirname(cp_norm)
+    cdir_base = os.path.basename(cdir)
+    if nbin:
+        nbin_norm = os.path.normpath(nbin)
+        bdir = os.path.dirname(nbin_norm)
+        if os.path.basename(bdir) in ("sbin", "bin"):
+            bparent = os.path.dirname(bdir)
+            if bparent and bparent not in _SYSTEM_NGINX_ROOTS and os.path.isdir(bparent):
+                if cp_norm.startswith(bparent + "/"):
+                    return bparent
+        elif bdir and bdir not in _SYSTEM_NGINX_ROOTS and os.path.isdir(bdir):
+            if cdir_base == "conf" and os.path.dirname(cdir) == bdir:
+                return bdir
+    if cdir_base == "conf":
+        cparent = os.path.dirname(cdir)
+        if cparent and cparent not in _SYSTEM_NGINX_ROOTS and os.path.isdir(cparent):
+            for marker in ("logs", "sbin/nginx", "bin/nginx", "nginx"):
+                if os.path.exists(os.path.join(cparent, marker)):
+                    return cparent
+    return ""
+
+def resolve_nginx_prefix(cp, nbin="", master=None, exec_id=None, explicit="", compiled_prefix=None):
+    exp = _to_text(explicit or "").strip()
+    if exp:
+        ep = safe_path(exp)
+        if os.path.isdir(ep):
+            return ep, (compiled_prefix or "")
+    m_prefix, _ = _parse_master_nginx_flags(master)
+    if m_prefix:
+        try:
+            mp = safe_path(m_prefix)
+            if os.path.isdir(mp):
+                return mp, (compiled_prefix or "")
+        except Exception:
+            pass
+    inferred = _infer_custom_prefix(cp, nbin)
+    if not inferred:
+        return "", (compiled_prefix or "")
+    if compiled_prefix is None:
+        compiled_prefix = _read_compiled_prefix(nbin, exec_id=exec_id)
+    comp_norm = os.path.normpath(compiled_prefix) if compiled_prefix else ""
+    if not comp_norm or comp_norm != inferred or not os.path.isdir(comp_norm):
+        return inferred, compiled_prefix
+    return "", compiled_prefix
+
+def _discover_nginx_t_files(main_p, nbin="", exec_id=None, runtime_prefix=""):
+    if not nbin:
+        try:
+            nbin = find_nginx_bin("", main_p)
+        except Exception:
+            return [], runtime_prefix or ""
+    compiled = _read_compiled_prefix(nbin, exec_id=exec_id)
+    eff_prefix = runtime_prefix or compiled
+    try:
+        rc, out = run_cmd_as(_nginx_cmd(nbin, ["-T", "-c", main_p], prefix=runtime_prefix), timeout=15, exec_id=exec_id)
+        if rc == 0 and out:
+            found = []
+            for m in CONF_HEADER_RE.finditer(out):
+                cand = m.group(1).strip()
+                if cand:
+                    found.append(os.path.normpath(cand))
+            return found, eff_prefix
+    except Exception:
+        pass
+    return [], eff_prefix
+
+def _resolve_include_hits(pat, base_dir, cur_dir, prefix=""):
+    if pat.startswith("/"):
+        return sorted(glob.glob(pat))
+    for root in (base_dir, cur_dir, prefix):
+        if not root:
+            continue
+        hits = sorted(glob.glob(os.path.join(root, pat)))
+        if hits:
+            return hits
+    return []
+
+def collect_tree_with_meta(main_conf, nbin="", exec_id=None, runtime_prefix=""):
+    main_p = safe_path(main_conf)
+    if not os.path.isfile(main_p):
+        raise IOError("conf not found: %s" % main_p)
+    base_dir = os.path.dirname(main_p)
+    t_files, prefix = _discover_nginx_t_files(main_p, nbin=nbin, exec_id=exec_id, runtime_prefix=runtime_prefix)
+    files = []
+    seen = set()
+    warnings = []
+    truncated = [False]
+    skip_names = ("mime.types", "fastcgi_params", "uwsgi_params", "scgi_params", "koi-utf", "koi-win", "win-utf")
+
+    def add_file(fp, is_main):
+        if len(files) >= MAX_CONF_FILES:
+            truncated[0] = True
+            return None
+        try:
+            rp = safe_path(os.path.normpath(fp))
+        except Exception:
+            return None
+        if rp in seen or not os.path.isfile(rp):
+            return None
+        if os.path.basename(rp) in skip_names:
+            return None
+        raw = _read_bytes(rp)
+        if len(raw) > MAX_CONF_BYTES or b"\x00" in raw:
+            warnings.append(u"配置文件超过 %dKB 或为二进制，已跳过: %s" % (MAX_CONF_BYTES // 1024, rp))
+            return None
+        seen.add(rp)
+        txt = raw.decode("utf-8", "replace")
+        files.append({"path": rp, "content": txt, "sha256": hashlib.sha256(raw).hexdigest(), "size": len(raw), "is_main": is_main})
+        return rp, txt
+
+    def walk(fp, depth, is_main):
+        if depth > MAX_INCLUDE_DEPTH:
+            warnings.append(u"include 嵌套深度超过 %d 层，已跳过: %s" % (MAX_INCLUDE_DEPTH, fp))
+            return
+        added = add_file(fp, is_main)
+        if not added:
+            return
+        rp, txt = added
+        cur_dir = os.path.dirname(rp)
+        for pat in _iter_includes(txt):
+            for hit in _resolve_include_hits(pat, base_dir, cur_dir, prefix):
+                walk(hit, depth + 1, False)
+
+    walk(main_p, 0, True)
+    for tf in t_files:
+        if tf not in seen:
+            walk(tf, 1, False)
+    if truncated[0]:
+        warnings.append(u"include 配置文件数量达到上限（%d 个），部分文件未展开" % MAX_CONF_FILES)
+    return files, {"file_count": len(files), "truncated": truncated[0], "warnings": warnings[:20], "prefix": prefix}
+
+def do_probe(params):
+    cp = safe_path(params.get("conf_path"))
+    if not os.path.isfile(cp):
+        return {"ok": False, "error": u"配置文件不存在: %s" % cp}
+    nbin = find_nginx_bin(params.get("nginx_bin", ""), cp)
+    master = detect_master_process(cp, nbin)
+    exec_id = resolve_exec_identity(cp, master)
+    runtime_prefix, _ = resolve_nginx_prefix(
+        cp, nbin=nbin, master=master, exec_id=exec_id, explicit=params.get("nginx_prefix", ""),
+    )
+    _, vout = run_cmd_as([nbin, "-v"], exec_id=exec_id)
+    ver = vout.splitlines()[0].replace("nginx version:", "").strip() if vout else "unknown"
+    rc_t, tout = run_cmd_as(_nginx_cmd(nbin, ["-t", "-c", cp], prefix=runtime_prefix), exec_id=exec_id)
+    txt = _read_text(cp)
+    um = USER_RE.search(txt)
+    incs = _iter_includes(txt)
+    sys_pid = detect_systemd_nginx_pid()
+    reload_mode = "systemctl" if (master and sys_pid and master["pid"] == sys_pid) else "signal"
+    st_cp = os.stat(cp)
+    try:
+        cp_owner = "%s:%s" % (pwd.getpwuid(st_cp.st_uid).pw_name, grp.getgrgid(st_cp.st_gid).gr_name)
+    except KeyError:
+        cp_owner = "%s:%s" % (st_cp.st_uid, st_cp.st_gid)
+    run_user = master["user"] if (master and master["uid"] != 0) else (um.group(1) if um else exec_id["user"])
+    return {
+        "ok": True, "nginx_bin": nbin, "nginx_prefix": runtime_prefix, "version": ver, "conf_path": cp,
+        "run_user": run_user, "master_user": master["user"] if master else "",
+        "conf_owner": cp_owner, "include_patterns": incs,
+        "reload_mode": reload_mode, "syntax_ok": rc_t == 0, "syntax_output": tout[:2000],
+    }
+
+def do_read_tree(params):
+    cp = safe_path(params.get("conf_path"))
+    nbin = ""
+    try:
+        nbin = find_nginx_bin(params.get("nginx_bin", ""), cp)
+    except Exception:
+        pass
+    master = detect_master_process(cp, nbin) if nbin else None
+    exec_id = resolve_exec_identity(cp, master)
+    runtime_prefix, _ = resolve_nginx_prefix(
+        cp, nbin=nbin, master=master, exec_id=exec_id, explicit=params.get("nginx_prefix", ""),
+    )
+    files, meta = collect_tree_with_meta(cp, nbin=nbin, exec_id=exec_id, runtime_prefix=runtime_prefix)
+    meta["nginx_prefix"] = runtime_prefix
+    return {"ok": True, "main_conf": cp, "files": files, "tree_meta": meta}
+
+def _rewrite_includes(
+    txt, base_dir, stage_root, main_dir,
+    staged_dirs=None, cur_dir="", staged_files=None, deleted_files=None, nginx_prefix="",
+):
+    staged_dirs = staged_dirs or set([base_dir])
+    staged_files = staged_files or set()
+    deleted_files = deleted_files or set()
+
+    def _resolve_abs(pat):
+        if pat.startswith("/"):
+            return os.path.normpath(pat)
+        cands = []
+        for root in (main_dir, cur_dir, nginx_prefix):
+            if root:
+                p = os.path.normpath(os.path.join(root, pat))
+                if p not in cands:
+                    cands.append(p)
+        for p in cands:
+            if p in staged_files or p in deleted_files:
+                return p
+        for p in cands:
+            if any(ch in p for ch in ("*", "?", "[")):
+                if os.path.dirname(p) in staged_dirs or glob.glob(p):
+                    return p
+            elif os.path.isfile(p):
+                return p
+        return cands[0] if cands else pat
+
+    def _sub(m):
+        prefix = m.group(0)[:m.group(0).find("include")]
+        pat = (m.group(2) or m.group(3) or m.group(4) or "").strip()
+        if not pat:
+            return m.group(0)
+        full = _resolve_abs(pat)
+        has_glob = any(ch in full for ch in ("*", "?", "["))
+        if not has_glob:
+            if full in staged_files or full in deleted_files:
+                return "%sinclude %s%s;" % (prefix, stage_root, full)
+            return "%sinclude %s;" % (prefix, full)
+        full_dir = os.path.dirname(full)
+        if full.startswith(base_dir) or any(full_dir == d or full_dir.startswith(d + "/") for d in staged_dirs):
+            return "%sinclude %s%s;" % (prefix, stage_root, full)
+        return "%sinclude %s;" % (prefix, full)
+
+    return INC_RE.sub(_sub, txt)
+
+def _chown_tree(root_dir, uid, gid):
+    os.chmod(root_dir, 0o755)
+    for cur, dirs, fns in os.walk(root_dir):
+        os.chown(cur, uid, gid)
+        for d in dirs:
+            os.chown(os.path.join(cur, d), uid, gid)
+        for fn in fns:
+            os.chown(os.path.join(cur, fn), uid, gid)
+
+def do_validate_stage(params):
+    cp = safe_path(params.get("conf_path"))
+    nbin = find_nginx_bin(params.get("nginx_bin", ""), cp)
+    master = detect_master_process(cp, nbin)
+    exec_id = resolve_exec_identity(cp, master)
+    runtime_prefix, compiled_prefix = resolve_nginx_prefix(
+        cp, nbin=nbin, master=master, exec_id=exec_id, explicit=params.get("nginx_prefix", ""),
+    )
+    tree, tree_meta = collect_tree_with_meta(cp, nbin=nbin, exec_id=exec_id, runtime_prefix=runtime_prefix)
+    nginx_prefix = runtime_prefix or _to_text((tree_meta or {}).get("prefix") or "") or compiled_prefix
+    main_dir = os.path.dirname(cp)
+    writes = dict((safe_path(w["path"]), _to_text(w["content"])) for w in (params.get("file_writes") or []))
+    deletes = set(safe_path(d) for d in (params.get("file_deletes") or []))
+    stage = tempfile.mkdtemp(prefix="devops-nginx-stage-")
+    try:
+        all_files = dict((f["path"], f["content"]) for f in tree)
+        for dp in deletes:
+            all_files.pop(dp, None)
+        all_files.update(writes)
+        staged_files = set(all_files.keys())
+        staged_dirs = set([main_dir])
+        for fp in all_files:
+            staged_dirs.add(os.path.dirname(fp))
+        for fp, content in all_files.items():
+            dst = stage + fp
+            _makedirs(os.path.dirname(dst))
+            rewritten = _rewrite_includes(
+                content, main_dir, stage, main_dir,
+                staged_dirs=staged_dirs, cur_dir=os.path.dirname(fp),
+                staged_files=staged_files, deleted_files=deletes, nginx_prefix=nginx_prefix,
+            )
+            _write_text(dst, rewritten)
+        if int(exec_id["uid"]) != 0 and os.geteuid() == 0:
+            _chown_tree(stage, int(exec_id["uid"]), int(exec_id["gid"]))
+        rc, out = run_cmd_as(_nginx_cmd(nbin, ["-t", "-c", stage + cp], prefix=runtime_prefix), exec_id=exec_id)
+        return {
+            "ok": rc == 0, "exit_code": rc, "output": out[:4000],
+            "exec_user": exec_id["user"], "nginx_prefix": runtime_prefix,
+        }
+    finally:
+        shutil.rmtree(stage, ignore_errors=True)
+
+def resolve_file_ownership(path_str, main_conf):
+    if os.path.isfile(path_str):
+        st = os.stat(path_str)
+        return stat.S_IMODE(st.st_mode), st.st_uid, st.st_gid
+    parent_dir = os.path.dirname(path_str)
+    if os.path.isdir(parent_dir):
+        for sib in sorted(glob.glob(os.path.join(parent_dir, "*.conf"))):
+            if os.path.isfile(sib):
+                st = os.stat(sib)
+                return stat.S_IMODE(st.st_mode), st.st_uid, st.st_gid
+    if os.path.isfile(main_conf):
+        st = os.stat(main_conf)
+        return stat.S_IMODE(st.st_mode), st.st_uid, st.st_gid
+    anc = parent_dir
+    while anc and anc != os.path.dirname(anc) and not os.path.exists(anc):
+        anc = os.path.dirname(anc)
+    st = os.stat(anc)
+    return 0o644, st.st_uid, st.st_gid
+
+def _ensure_parent_dir(parent_path, uid, gid):
+    if os.path.isdir(parent_path):
+        return
+    missing = []
+    cur = parent_path
+    while cur and not os.path.exists(cur) and cur != os.path.dirname(cur):
+        missing.append(cur)
+        cur = os.path.dirname(cur)
+    anc_mode = stat.S_IMODE(os.stat(cur).st_mode) if os.path.exists(cur) else 0o755
+    for d in reversed(missing):
+        if not os.path.isdir(d):
+            os.mkdir(d)
+        os.chmod(d, anc_mode)
+        if os.geteuid() == 0:
+            os.chown(d, int(uid), int(gid))
+
+def _atomic_write(path_str, content, target_mode, target_uid, target_gid):
+    parent_dir = os.path.dirname(path_str)
+    _ensure_parent_dir(parent_dir, target_uid, target_gid)
+    fd, tmp = tempfile.mkstemp(prefix=".devops_ngx_", dir=parent_dir)
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(content if isinstance(content, bytes) else _to_text(content).encode("utf-8"))
+        os.chmod(tmp, int(target_mode))
+        if os.geteuid() == 0:
+            os.chown(tmp, int(target_uid), int(target_gid))
+        if hasattr(os, "replace"):
+            os.replace(tmp, path_str)
+        else:
+            os.rename(tmp, path_str)
+        st = os.stat(path_str)
+        if stat.S_IMODE(st.st_mode) != int(target_mode):
+            raise OSError(u"文件权限未保持一致: %s" % path_str)
+        if os.geteuid() == 0 and (st.st_uid != int(target_uid) or st.st_gid != int(target_gid)):
+            raise OSError(u"文件属主未保持一致: %s" % path_str)
+    except Exception:
+        if os.path.exists(tmp):
+            os.unlink(tmp)
+        raise
+
+def _reload_nginx(nbin, cp, reload_mode, master=None, exec_id=None, runtime_prefix=""):
+    sys_pid = detect_systemd_nginx_pid() if reload_mode == "systemctl" else None
+    if reload_mode == "systemctl" and master and sys_pid and master["pid"] == sys_pid:
+        rc, out = run_cmd(["systemctl", "reload", "nginx"])
+        if rc == 0:
+            return rc, out
+    return run_cmd_as(_nginx_cmd(nbin, ["-s", "reload", "-c", cp], prefix=runtime_prefix), exec_id=exec_id)
+
+def _restore_from_backup(bdir, expected_post=None, check_only=False):
+    mf = json.loads(_read_text(os.path.join(bdir, "manifest.json")))
+    pending = []
+    # Check every path first. An in-flight local failure can have only a subset written.
+    post = mf.get("post_hashes", expected_post)
+    for entry in mf.get("entries", []):
+        fp = entry["path"]
+        raw = _read_bytes(os.path.join(bdir, entry["backup_file"])) if entry["existed"] else None
+        if expected_post is not None:
+            if fp not in post:
+                raise ValueError(u"CAS 冲突: 缺少发布后文件基线 %s" % fp)
+            if os.path.lexists(fp) and not os.path.isfile(fp):
+                raise ValueError(u"CAS 冲突: 文件类型已变更 %s" % fp)
+            current = sha256_file(fp) if os.path.isfile(fp) else None
+            before = hashlib.sha256(raw).hexdigest() if raw is not None else None
+            if current == before:
+                continue  # Retry after a partially completed rollback.
+            if current != post[fp]:
+                raise ValueError(u"CAS 冲突: 发布后文件已变更 %s" % fp)
+        pending.append((entry, raw))
+    if not check_only:
+        for entry, raw in pending:
+            fp = entry["path"]
+            if entry["existed"]:
+                _atomic_write(fp, raw, int(entry["mode"]), int(entry["uid"]), int(entry["gid"]))
+            elif os.path.exists(fp):
+                os.unlink(fp)
+    return [entry["path"] for entry, _ in pending]
+
+def _backup_root():
+    return os.environ.get("DEVOPS_NGINX_BACKUP_DIR", "/var/backups/devops-nginx")
+
+def do_apply(params):
+    cp = safe_path(params.get("conf_path"))
+    nbin = find_nginx_bin(params.get("nginx_bin", ""), cp)
+    op_id = re.sub(r"[^A-Za-z0-9_-]", "", _to_text(params.get("op_id") or ""))[:64] or "op"
+    reload_mode = _to_text(params.get("reload_mode") or "signal")
+    expected = params.get("expected_hashes") or {}
+    writes = [(safe_path(w["path"]), _to_text(w["content"])) for w in (params.get("file_writes") or [])]
+    deletes = [safe_path(d) for d in (params.get("file_deletes") or [])]
+    before_master = detect_master_process(cp, nbin)
+    exec_id = resolve_exec_identity(cp, before_master)
+    runtime_prefix, _ = resolve_nginx_prefix(
+        cp, nbin=nbin, master=before_master, exec_id=exec_id, explicit=params.get("nginx_prefix", ""),
+    )
+    main_dir = os.path.dirname(cp).rstrip("/")
+    allowed_dirs = set([main_dir])
+    for root_dir in (main_dir, runtime_prefix):
+        if not root_dir:
+            continue
+        try:
+            for pat in _iter_includes(_read_text(cp)):
+                base_pat = re.split(r"[*?\[\s]", pat, 1)[0].rstrip("/")
+                if not base_pat:
+                    continue
+                resolved = os.path.normpath(base_pat if base_pat.startswith("/") else os.path.join(root_dir, base_pat))
+                if resolved.endswith(".conf"):
+                    resolved = os.path.dirname(resolved)
+                if resolved and resolved != "/":
+                    allowed_dirs.add(resolved.rstrip("/"))
+        except Exception:
+            pass
+    touched_all = [fp for fp, _ in writes] + deletes
+    if not touched_all:
+        return {"ok": False, "error": u"变更文件列表不能为空"}
+    for fp in touched_all:
+        in_allowed = any(fp == d or fp.startswith(d + "/") for d in allowed_dirs)
+        if fp != cp and not (fp.endswith(".conf") and in_allowed):
+            return {"ok": False, "error": u"安全拒绝：目标路径超出 Nginx 配置目录范围 %s" % fp}
+        if fp not in expected:
+            return {"ok": False, "error": u"CAS 冲突: 缺少文件哈希校验 %s" % fp}
+    for fp, exp_sha in expected.items():
+        fp = safe_path(fp)
+        exists = os.path.isfile(fp)
+        if exp_sha is None:
+            if exists:
+                return {"ok": False, "error": u"CAS 冲突: 目标文件已存在 %s" % fp}
+        else:
+            if not exists or sha256_file(fp) != exp_sha:
+                return {"ok": False, "error": u"CAS 冲突: 线上文件已变更 %s" % fp}
+    bdir = os.path.join(_backup_root(), op_id)
+    _makedirs(bdir)
+    touched = sorted(set([fp for fp, _ in writes]) | set(deletes))
+    entries = []
+    for idx, fp in enumerate(touched):
+        if os.path.isfile(fp):
+            st = os.stat(fp)
+            bname = "f_%d.bak" % idx
+            _write_bytes(os.path.join(bdir, bname), _read_bytes(fp))
+            entries.append({"path": fp, "existed": True, "backup_file": bname, "mode": stat.S_IMODE(st.st_mode), "uid": st.st_uid, "gid": st.st_gid})
+        else:
+            entries.append({"path": fp, "existed": False})
+    post = dict((fp, hashlib.sha256(content.encode("utf-8")).hexdigest()) for fp, content in writes)
+    post.update(dict.fromkeys(deletes))
+    _write_text(os.path.join(bdir, "manifest.json"), json.dumps({
+        "op_id": op_id, "conf_path": cp, "entries": entries, "post_hashes": post,
+    }, ensure_ascii=False))
+    try:
+        file_perms = {}
+        for fp, content in writes:
+            t_mode, t_uid, t_gid = resolve_file_ownership(fp, cp)
+            _atomic_write(fp, content, t_mode, t_uid, t_gid)
+            file_perms[fp] = {"uid": t_uid, "gid": t_gid, "mode": oct(t_mode)}
+        for fp in deletes:
+            if os.path.isfile(fp):
+                os.unlink(fp)
+        rc_t, tout = run_cmd_as(_nginx_cmd(nbin, ["-t", "-c", cp], prefix=runtime_prefix), exec_id=exec_id)
+        if rc_t != 0:
+            _restore_from_backup(bdir)
+            return {"ok": False, "error": u"线上 nginx -t 失败，已自动回退备份: %s" % tout[:1500]}
+        rc_r, rout = _reload_nginx(nbin, cp, reload_mode, master=before_master, exec_id=exec_id, runtime_prefix=runtime_prefix)
+        if rc_r != 0:
+            _restore_from_backup(bdir)
+            _reload_nginx(nbin, cp, reload_mode, master=before_master, exec_id=exec_id, runtime_prefix=runtime_prefix)
+            return {"ok": False, "error": u"nginx reload 失败，已自动回退备份: %s" % rout[:1500]}
+        after_master = detect_master_process(cp, nbin)
+        if before_master and after_master and (after_master["uid"], after_master["gid"]) != (before_master["uid"], before_master["gid"]):
+            _restore_from_backup(bdir)
+            _reload_nginx(nbin, cp, reload_mode, master=before_master, exec_id=exec_id, runtime_prefix=runtime_prefix)
+            return {"ok": False, "error": u"安全告警：nginx master 进程属主发生异常变化 (%s -> %s)" % (before_master["user"], after_master["user"])}
+        new_hashes = dict((fp, sha256_file(fp)) for fp, _ in writes if os.path.isfile(fp))
+        return {
+            "ok": True, "backup_id": op_id, "new_hashes": new_hashes,
+            "exec_user": exec_id["user"], "nginx_prefix": runtime_prefix, "file_perms": file_perms,
+            "test_output": tout[:1500], "reload_output": rout[:800],
+        }
+    except Exception as exc:
+        _restore_from_backup(bdir)
+        return {"ok": False, "error": u"落盘异常已回退: %s" % _to_text(exc)}
+
+def do_rollback(params):
+    cp = safe_path(params.get("conf_path"))
+    nbin = find_nginx_bin(params.get("nginx_bin", ""), cp)
+    reload_mode = _to_text(params.get("reload_mode") or "signal")
+    bid = re.sub(r"[^A-Za-z0-9_-]", "", _to_text(params.get("backup_id") or ""))[:64]
+    bdir = os.path.join(_backup_root(), bid)
+    if not bid or not os.path.isfile(os.path.join(bdir, "manifest.json")):
+        return {"ok": False, "error": u"备份快照不存在: %s" % bid}
+    before_master = detect_master_process(cp, nbin)
+    exec_id = resolve_exec_identity(cp, before_master)
+    runtime_prefix, _ = resolve_nginx_prefix(
+        cp, nbin=nbin, master=before_master, exec_id=exec_id, explicit=params.get("nginx_prefix", ""),
+    )
+    try:
+        restored = _restore_from_backup(bdir, params.get("expected_post_hashes") or {}, params.get("check_only"))
+    except ValueError as exc:
+        return {"ok": False, "error": _to_text(exc)}
+    if params.get("check_only"):
+        return {"ok": True, "check_only": True, "already_restored": not restored}
+    # A previous attempt may have restored the bytes but failed to reload.
+    rc_t, tout = run_cmd_as(_nginx_cmd(nbin, ["-t", "-c", cp], prefix=runtime_prefix), exec_id=exec_id)
+    if rc_t != 0:
+        return {"ok": False, "error": u"回滚后 nginx -t 失败: %s" % tout[:1500]}
+    rc_r, rout = _reload_nginx(nbin, cp, reload_mode, master=before_master, exec_id=exec_id, runtime_prefix=runtime_prefix)
+    if rc_r != 0:
+        return {"ok": False, "error": u"回滚后 reload 失败: %s" % rout[:1500]}
+    after_master = detect_master_process(cp, nbin)
+    if before_master and after_master and (after_master["uid"], after_master["gid"]) != (before_master["uid"], before_master["gid"]):
+        return {"ok": False, "error": u"安全告警：回滚后 nginx master 进程属主发生变化 (%s -> %s)" % (before_master["user"], after_master["user"])}
+    return {"ok": True, "restored_files": restored, "already_restored": not restored, "exec_user": exec_id["user"], "nginx_prefix": runtime_prefix, "test_output": tout[:1000], "reload_output": rout[:800]}
+
+def _logrotate_dir():
+    return os.environ.get("DEVOPS_NGINX_LOGROTATE_DIR", "/etc/logrotate.d")
+
+def _safe_logrotate_path(p):
+    rp = safe_path(p)
+    root = os.path.normpath(_logrotate_dir())
+    base = os.path.basename(rp)
+    if os.path.dirname(rp) != root or not base.startswith("devops-nginx-") or not re.match(r"^[A-Za-z0-9._-]+$", base):
+        raise ValueError(u"logrotate 配置路径必须位于 %s/devops-nginx-* 下: %s" % (root, rp))
+    return rp
+
+def _find_logrotate_bin():
+    for c in (_which("logrotate"), "/usr/sbin/logrotate", "/sbin/logrotate", "/usr/bin/logrotate"):
+        if c and os.path.isfile(c) and os.access(c, os.X_OK):
+            return c
+    return ""
+
+def _uid_gid_names(uid, gid):
+    try:
+        uname = pwd.getpwuid(int(uid)).pw_name
+    except KeyError:
+        uname = str(uid)
+    try:
+        gname = grp.getgrgid(int(gid)).gr_name
+    except KeyError:
+        gname = str(gid)
+    return uname, gname
+
+def _stat_log_owner(log_path, fallback_uid, fallback_gid):
+    lp = os.path.normpath(log_path)
+    if os.path.isfile(lp):
+        st = os.stat(lp)
+        u, g = _uid_gid_names(st.st_uid, st.st_gid)
+        return {"path": lp, "exists": True, "mode": "0%o" % stat.S_IMODE(st.st_mode), "uid": st.st_uid, "gid": st.st_gid, "owner": u, "group": g}
+    parent = os.path.dirname(lp)
+    while parent and parent != "/" and not os.path.exists(parent):
+        parent = os.path.dirname(parent)
+    if parent and os.path.isdir(parent) and parent != "/":
+        st = os.stat(parent)
+        u, g = _uid_gid_names(st.st_uid, st.st_gid)
+        return {"path": lp, "exists": False, "mode": "0640", "uid": st.st_uid, "gid": st.st_gid, "owner": u, "group": g}
+    u, g = _uid_gid_names(fallback_uid, fallback_gid)
+    return {"path": lp, "exists": False, "mode": "0640", "uid": int(fallback_uid), "gid": int(fallback_gid), "owner": u, "group": g}
+
+def do_logrotate_inspect(params):
+    cp = safe_path(params.get("conf_path"))
+    lr_path = _safe_logrotate_path(params.get("logrotate_path"))
+    nbin = ""
+    try:
+        nbin = find_nginx_bin(params.get("nginx_bin", ""), cp)
+    except Exception:
+        pass
+    master = detect_master_process(cp, nbin) if nbin else None
+    exec_id = resolve_exec_identity(cp, master)
+    runtime_prefix, _ = resolve_nginx_prefix(
+        cp, nbin=nbin, master=master, exec_id=exec_id, explicit=params.get("nginx_prefix", ""),
+    )
+    eu, eg = _uid_gid_names(exec_id["uid"], exec_id["gid"])
+    lr_bin = _find_logrotate_bin()
+    existed = os.path.isfile(lr_path)
+    existing_content = _read_text(lr_path) if existed else ""
+    existing_sha = sha256_file(lr_path) if existed else None
+    owners = []
+    for raw_lp in (params.get("log_paths") or []):
+        try:
+            lp = safe_path(raw_lp)
+            owners.append(_stat_log_owner(lp, exec_id["uid"], exec_id["gid"]))
+        except Exception:
+            continue
+    return {
+        "ok": True, "logrotate_bin": lr_bin, "logrotate_path": lr_path,
+        "existed": existed, "existing_content": existing_content, "existing_sha256": existing_sha,
+        "exec_user": eu, "exec_group": eg, "exec_uid": int(exec_id["uid"]),
+        "nginx_bin": nbin, "nginx_prefix": runtime_prefix,
+        "log_owners": owners,
+    }
+
+def do_logrotate_validate(params):
+    lr_bin = _find_logrotate_bin()
+    if not lr_bin:
+        return {"ok": False, "error": u"目标主机未安装 logrotate"}
+    content = _to_text(params.get("content") or "")
+    if not content.strip():
+        return {"ok": False, "error": u"logrotate 配置内容不能为空"}
+    fd, tmp = tempfile.mkstemp(prefix="devops-ngx-lr-")
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(content.encode("utf-8"))
+        os.chmod(tmp, 0o644)
+        rc, out = run_cmd([lr_bin, "-d", tmp], timeout=20)
+        return {"ok": rc == 0, "exit_code": rc, "output": out[:4000]}
+    finally:
+        if os.path.exists(tmp):
+            os.unlink(tmp)
+
+def do_logrotate_apply(params):
+    lr_path = _safe_logrotate_path(params.get("logrotate_path"))
+    content = _to_text(params.get("content") or "")
+    if not content.strip():
+        return {"ok": False, "error": u"logrotate 配置内容不能为空"}
+    lr_bin = _find_logrotate_bin()
+    if not lr_bin:
+        return {"ok": False, "error": u"目标主机未安装 logrotate"}
+    op_id = re.sub(r"[^A-Za-z0-9_-]", "", _to_text(params.get("op_id") or ""))[:64] or "lr"
+    exp_sha = params.get("expected_sha256")
+    existed = os.path.isfile(lr_path)
+    if exp_sha is None:
+        if existed:
+            return {"ok": False, "error": u"CAS 冲突: logrotate 配置已存在 %s" % lr_path}
+    else:
+        if not existed or sha256_file(lr_path) != exp_sha:
+            return {"ok": False, "error": u"CAS 冲突: 线上 logrotate 配置已变更 %s" % lr_path}
+    bdir = os.path.join(_backup_root(), op_id)
+    _makedirs(bdir)
+    entry = {"path": lr_path, "existed": existed}
+    if existed:
+        st = os.stat(lr_path)
+        entry["mode"] = stat.S_IMODE(st.st_mode)
+        entry["uid"] = st.st_uid
+        entry["gid"] = st.st_gid
+        entry["backup_file"] = "f_0.bak"
+        _write_bytes(os.path.join(bdir, "f_0.bak"), _read_bytes(lr_path))
+    _write_text(os.path.join(bdir, "manifest.json"), json.dumps({
+        "op_id": op_id, "entries": [entry], "post_hashes": {lr_path: hashlib.sha256(content.encode("utf-8")).hexdigest()},
+    }))
+    try:
+        t_uid, t_gid = (0, 0) if os.geteuid() == 0 else (os.getuid(), os.getgid())
+        _atomic_write(lr_path, content, 0o644, t_uid, t_gid)
+        rc, out = run_cmd([lr_bin, "-d", lr_path], timeout=20)
+        if rc != 0:
+            _restore_from_backup(bdir)
+            return {"ok": False, "error": u"logrotate -d 校验失败，已自动回退: %s" % out[:1500]}
+        return {"ok": True, "backup_id": op_id, "logrotate_path": lr_path, "sha256": sha256_file(lr_path), "output": out[:1500]}
+    except Exception as exc:
+        _restore_from_backup(bdir)
+        return {"ok": False, "error": u"logrotate 落盘异常已回退: %s" % _to_text(exc)}
+
+def do_logrotate_rollback(params):
+    bid = re.sub(r"[^A-Za-z0-9_-]", "", _to_text(params.get("backup_id") or ""))[:64]
+    bdir = os.path.join(_backup_root(), bid)
+    if not bid or not os.path.isfile(os.path.join(bdir, "manifest.json")):
+        return {"ok": False, "error": u"备份快照不存在: %s" % bid}
+    try:
+        restored = _restore_from_backup(bdir, params.get("expected_post_hashes") or {}, params.get("check_only"))
+    except ValueError as exc:
+        return {"ok": False, "error": _to_text(exc)}
+    if params.get("check_only"):
+        return {"ok": True, "check_only": True, "already_restored": not restored}
+    return {"ok": True, "restored_files": restored, "already_restored": not restored}
+
+req = json.loads(sys.stdin.read())
+act = req.get("action")
+handlers = {
+    "nginx_probe": do_probe, "nginx_read_tree": do_read_tree, "nginx_validate_stage": do_validate_stage,
+    "nginx_apply": do_apply, "nginx_rollback": do_rollback,
+    "nginx_logrotate_inspect": do_logrotate_inspect, "nginx_logrotate_validate": do_logrotate_validate,
+    "nginx_logrotate_apply": do_logrotate_apply, "nginx_logrotate_rollback": do_logrotate_rollback,
+}
+try:
+    res = handlers[act](req.get("params") or {})
+except Exception as exc:
+    res = {"ok": False, "error": _to_text(exc)}
+print(json.dumps(res, ensure_ascii=True))
+'''
+
+def _build_remote_py_sh(src: str, tag: str, err_key: str, err_msg: str) -> str:
+    b64 = base64.b64encode(zlib.compress(src.encode("utf-8"), 9)).decode("ascii")
+    return (
+        'PY=""; '
+        'for p in python3 /usr/bin/python3 /usr/local/bin/python3 /usr/libexec/platform-python '
+        'python2 /usr/bin/python2 python /usr/bin/python; do '
+        'if command -v "$p" >/dev/null 2>&1 || [ -x "$p" ]; then PY="$p"; break; fi; '
+        'done; '
+        'if [ -z "$PY" ]; then '
+        'printf \'{"ok":false,"' + err_key + '":"' + err_msg + '"}\\n\'; exit 127; '
+        'fi; '
+        'exec "$PY" -c "import base64,zlib; exec(compile(zlib.decompress(base64.b64decode(\''
+        + b64
+        + '\')).decode(\'utf-8\'),\'' + tag + '\',\'exec\'))"'
+    )
+
+
+def _run_remote_json_ssh(
+    ip: str, sh_cmd: str, payload: str, action_id: str, timeout_s: int, err_key: str
+) -> Dict[str, Any]:
+    started = time.monotonic()
+    cmd = [
+        _ssh_bin(), "-o", "BatchMode=yes", "-o", "ConnectTimeout=5",
+        "-o", "StrictHostKeyChecking=no", "-o", "LogLevel=ERROR",
+        f"root@{ip}", "sh", "-c", shlex.quote(sh_cmd),
+    ]
+    try:
+        proc = subprocess.run(cmd, input=payload, capture_output=True, text=True, timeout=timeout_s)
+        lines = [ln for ln in (proc.stdout or "").splitlines() if ln.strip().startswith("{")]
+        data = json.loads(lines[-1]) if lines else {"ok": False, err_key: (proc.stderr or proc.stdout or f"exit={proc.returncode}")[:400]}
+    except subprocess.TimeoutExpired:
+        data = {"ok": False, err_key: f"{action_id} timed out after {timeout_s}s"}
+    except Exception as exc:
+        data = {"ok": False, err_key: str(exc)[:400]}
+    data["host"] = ip
+    data["duration_ms"] = int((time.monotonic() - started) * 1000)
+    return data
+
+
+_NGINX_REMOTE_SH = _build_remote_py_sh(
+    _NGINX_REMOTE_PY, "<nginx_remote>", "error", "目标主机未找到可用的 python3/platform-python/python2 解释器"
+)
+
+
+def _run_nginx_on_host(ip: str, action_id: str, params: Dict[str, Any], timeout_s: int = 45) -> Dict[str, Any]:
+    payload = json.dumps({"action": action_id, "params": params}, ensure_ascii=False)
+    return _run_remote_json_ssh(ip, _NGINX_REMOTE_SH, payload, action_id, timeout_s, "error")
+
+
+def _handle_nginx_builtin(action_id: str, req: Dict[str, Any]) -> int:
+    try:
+        targets = _validate_targets(req.get("targets"), 10)
+    except ValueError as exc:
+        return _err("validation_error", str(exc))
+    params = req.get("params") if isinstance(req.get("params"), dict) else {}
+    started = time.monotonic()
+    # Apply/rollback run sequentially (canary order) so failure stops rollout; probe/read can run in parallel
+    results: List[Dict[str, Any]] = []
+    auto_rolled_back: List[Dict[str, Any]] = []
+    if action_id in ("nginx_rollback", "nginx_logrotate_rollback") and len(targets) > 1:
+        # Do not restore the first node if another node already has a conflicting edit.
+        check_params = dict(params, check_only=True)
+        with ThreadPoolExecutor(max_workers=min(5, len(targets))) as pool:
+            checks = list(pool.map(lambda ip: _run_nginx_on_host(ip, action_id, check_params, timeout_s=35), targets))
+        if any(not r.get("ok") for r in checks):
+            return _emit({
+                "ok": False, "action_id": action_id, "preflight_failed": True, "hosts": checks,
+                "duration_ms": int((time.monotonic() - started) * 1000),
+                "total_targets": len(targets), "succeeded_targets": 0, "failed_targets": len(targets),
+            })
+    if action_id in ("nginx_apply", "nginx_rollback", "nginx_logrotate_apply", "nginx_logrotate_rollback"):
+        succeeded_ips: List[str] = []
+        for ip in targets:
+            res = _run_nginx_on_host(ip, action_id, params, timeout_s=60)
+            results.append(res)
+            if not res.get("ok"):
+                if action_id in ("nginx_apply", "nginx_logrotate_apply") and succeeded_ips:
+                    rb_action = "nginx_logrotate_rollback" if action_id == "nginx_logrotate_apply" else "nginx_rollback"
+                    rb_params = dict(params)
+                    rb_params["backup_id"] = params.get("op_id") or ""
+                    for ok_ip in reversed(succeeded_ips):
+                        auto_rolled_back.append(_run_nginx_on_host(ok_ip, rb_action, rb_params, timeout_s=60))
+                break
+            succeeded_ips.append(ip)
+    else:
+        with ThreadPoolExecutor(max_workers=min(5, len(targets))) as pool:
+            results = list(pool.map(lambda ip: _run_nginx_on_host(ip, action_id, params, timeout_s=35), targets))
+    ok_count = sum(1 for r in results if r.get("ok"))
+    payload_out: Dict[str, Any] = {
+        "ok": ok_count == len(targets),
+        "action_id": action_id,
+        "duration_ms": int((time.monotonic() - started) * 1000),
+        "total_targets": len(targets),
+        "succeeded_targets": ok_count,
+        "failed_targets": len(targets) - ok_count,
+        "hosts": results,
+    }
+    if auto_rolled_back:
+        payload_out["auto_rolled_back"] = auto_rolled_back
+    return _emit(payload_out)
+
+
+_HOST_BUILTIN_REMOTE_PY = r'''
+from __future__ import print_function
+import difflib, io, json, os, re, shutil, subprocess, sys, tempfile, time
+
+FORBIDDEN_MOUNT_PREFIXES = (
+    "/", "/bin", "/boot", "/dev", "/etc", "/lib", "/lib64",
+    "/proc", "/root", "/run", "/sbin", "/sys", "/usr", "/var/run",
+)
+IPV4_RE = re.compile(r"^(?:(?:25[0-5]|2[0-4]\d|1?\d?\d)\.){3}(?:25[0-5]|2[0-4]\d|1?\d?\d)$")
+HOST_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9._ -]{0,251}[A-Za-z0-9])?$")
+NFS_SRC_RE = re.compile(r"^[A-Za-z0-9._-]+:/[A-Za-z0-9._/@+-]{1,255}$")
+OPTS_RE = re.compile(r"^[A-Za-z0-9_=,.-]{1,128}$")
+
+def _read_text(path):
+    if not os.path.exists(path):
+        return ""
+    with io.open(path, "r", encoding="utf-8", errors="replace") as f:
+        return f.read()
+
+def _atomic_write_with_backup(path, content):
+    ts = time.strftime("%Y%m%d%H%M%S", time.gmtime())
+    backup = "%s.bak.%s" % (path, ts)
+    if os.path.exists(path):
+        shutil.copy2(path, backup)
+    else:
+        backup = ""
+    parent = os.path.dirname(path) or "/etc"
+    fd, tmp_path = tempfile.mkstemp(prefix=".hostops_", dir=parent)
+    try:
+        with os.fdopen(fd, "w") as f:
+            f.write(content)
+        os.chmod(tmp_path, 0o644)
+        if hasattr(os, "replace"):
+            os.replace(tmp_path, path)
+        else:
+            os.rename(tmp_path, path)
+    except Exception:
+        try:
+            os.unlink(tmp_path)
+        except Exception:
+            pass
+        raise
+    return backup
+
+def _unified_diff(old_text, new_text, path):
+    diff_lines = list(difflib.unified_diff(
+        old_text.splitlines(True),
+        new_text.splitlines(True),
+        fromfile="%s (before)" % path,
+        tofile="%s (after)" % path,
+        n=2,
+    ))
+    return "".join(diff_lines)
+
+def _parse_hosts_entries(text):
+    out = []
+    for idx, raw in enumerate(text.splitlines(), 1):
+        stripped = raw.split("#", 1)[0].strip()
+        if not stripped:
+            continue
+        toks = stripped.split()
+        if len(toks) >= 2:
+            out.append({"line_no": idx, "ip": toks[0], "hosts": toks[1:], "raw": raw})
+    return out
+
+def _do_hosts_inspect(params):
+    hosts_path = os.environ.get("HOST_OPS_HOSTS_FILE", "/etc/hosts")
+    old_text = _read_text(hosts_path)
+    entries = _parse_hosts_entries(old_text)
+    q_host = str(params.get("hostname") or "").strip()
+    q_ip = str(params.get("ip") or "").strip()
+    q_hosts = [h.lower() for h in q_host.split() if h.strip()]
+    matches = []
+    has_exact = False
+    has_conflict = False
+    for e in entries:
+        e_hosts_low = [h.lower() for h in e["hosts"]]
+        host_hit = any(qh in e_hosts_low for qh in q_hosts) if q_hosts else False
+        ip_hit = (e["ip"] == q_ip) if q_ip else False
+        if (not q_hosts and not q_ip) or host_hit or ip_hit:
+            matches.append(e)
+        if q_hosts and host_hit:
+            if q_ip and e["ip"] == q_ip and set(q_hosts).issubset(set(e_hosts_low)):
+                has_exact = True
+            else:
+                has_conflict = True
+    lines = ["L%d: %s" % (m["line_no"], m["raw"]) for m in matches[:40]]
+    summary = (
+        "发现已有相同映射（共 %d 条匹配，存在冲突=%s，存在完全一致=%s）" % (len(matches), has_conflict, has_exact)
+        if matches else "未在 /etc/hosts 中发现匹配条目"
+    )
+    raw_out = "\n".join(lines) if lines else "(无匹配条目)"
+    return {
+        "ok": True, "summary": summary, "matches": matches[:40],
+        "has_conflict": has_conflict, "has_exact": has_exact,
+        "sections": {"HOSTS_MATCHES": raw_out}, "raw": "[HOSTS_MATCHES]\n" + raw_out,
+        "commands": ["inspect " + hosts_path],
+    }
+
+def _do_hosts_config(params, dry_run):
+    hosts_path = os.environ.get("HOST_OPS_HOSTS_FILE", "/etc/hosts")
+    ip = str(params.get("ip") or "").strip()
+    hostname = " ".join(str(params.get("hostname") or "").split())
+    mode = str(params.get("conflict_mode") or "replace").strip()
+    if not IPV4_RE.match(ip):
+        return {"ok": False, "summary": "非法 IPv4 地址: " + ip}
+    if not HOST_RE.match(hostname):
+        return {"ok": False, "summary": "非法主机名: " + hostname}
+    if mode not in ("replace", "append"):
+        return {"ok": False, "summary": "conflict_mode 仅支持 replace 或 append"}
+
+    old_text = _read_text(hosts_path)
+    target_hosts = {h.lower() for h in hostname.split()}
+    new_line = "%s\t%s" % (ip, hostname)
+    lines = old_text.splitlines()
+    existing_matches = []
+    out_lines = []
+    replaced = False
+    exact_exists = False
+
+    for idx, raw in enumerate(lines, 1):
+        stripped = raw.split("#", 1)[0].strip()
+        toks = stripped.split() if stripped else []
+        if len(toks) >= 2:
+            row_ip, row_hosts = toks[0], toks[1:]
+            row_hosts_low = {h.lower() for h in row_hosts}
+            if target_hosts & row_hosts_low:
+                existing_matches.append({"line_no": idx, "ip": row_ip, "hosts": row_hosts, "raw": raw})
+                if row_ip == ip and target_hosts.issubset(row_hosts_low):
+                    exact_exists = True
+                if mode == "replace":
+                    if not replaced:
+                        out_lines.append(new_line)
+                        replaced = True
+                    continue
+        out_lines.append(raw)
+
+    if mode == "replace":
+        if not replaced:
+            out_lines.append(new_line)
+    elif mode == "append":
+        if not exact_exists:
+            out_lines.append(new_line)
+
+    new_text = "\n".join(out_lines) + "\n"
+    diff_text = _unified_diff(old_text, new_text, hosts_path)
+    changed = (new_text != old_text)
+    if dry_run:
+        return {
+            "ok": True, "dry_run": True, "changed": changed, "file_path": hosts_path,
+            "diff": diff_text, "existing_matches": existing_matches,
+            "summary": "预演完成（%s）" % ("有变更" if changed else "无变更"),
+            "sections": {"DIFF": diff_text or "(无变更)"},
+            "raw": diff_text or "(无变更)",
+            "commands": ["update %s -> %s %s (mode=%s)" % (hosts_path, ip, hostname, mode)],
+        }
+    backup = _atomic_write_with_backup(hosts_path, new_text) if changed else ""
+    summary = "已更新 /etc/hosts（mode=%s，备份：%s）" % (mode, backup or "无变更未写入")
+    return {
+        "ok": True, "changed": changed, "backup_path": backup, "file_path": hosts_path,
+        "diff": diff_text, "existing_matches": existing_matches, "summary": summary,
+        "sections": {"DIFF": diff_text or "(无变更)"},
+        "raw": "[DIFF]\n" + (diff_text or "(无变更)"),
+        "commands": ["update %s -> %s %s (mode=%s)" % (hosts_path, ip, hostname, mode)],
+    }
+
+def _safe_mount_point(mp):
+    norm = os.path.normpath(mp)
+    if not norm.startswith("/") or ".." in norm.split("/"):
+        return None
+    if norm in FORBIDDEN_MOUNT_PREFIXES:
+        return None
+    for pref in ("/proc/", "/sys/", "/dev/", "/boot/", "/etc/", "/bin/", "/sbin/", "/usr/", "/lib/", "/lib64/", "/root/"):
+        if norm.startswith(pref):
+            return None
+    return norm
+
+def _current_mount_source(mp):
+    mounts_file = os.environ.get("HOST_OPS_MOUNTS_FILE", "/proc/mounts")
+    for raw in _read_text(mounts_file).splitlines():
+        toks = raw.split()
+        if len(toks) >= 3 and os.path.normpath(toks[1]) == mp:
+            return toks[0], toks[2]
+    return "", ""
+
+def _do_nfs_mount(params, dry_run):
+    fstab_path = os.environ.get("HOST_OPS_FSTAB_FILE", "/etc/fstab")
+    raw_mp = str(params.get("mount_point") or "").strip()
+    nfs_source = str(params.get("nfs_source") or "").strip()
+    fs_type = str(params.get("fs_type") or "nfs").strip()
+    mount_options = str(params.get("mount_options") or "defaults,_netdev").strip()
+    mp = _safe_mount_point(raw_mp)
+    if not mp:
+        return {"ok": False, "summary": "安全拦截：非法的挂载路径或禁止挂载至系统关键目录: " + raw_mp}
+    if not NFS_SRC_RE.match(nfs_source):
+        return {"ok": False, "summary": "非法 NFS 源地址格式（应为 <host>:/<path>）: " + nfs_source}
+    if fs_type not in ("nfs", "nfs4"):
+        return {"ok": False, "summary": "文件系统类型仅支持 nfs 或 nfs4"}
+    if not OPTS_RE.match(mount_options):
+        return {"ok": False, "summary": "挂载参数含非法字符: " + mount_options}
+
+    cur_src, cur_fs = _current_mount_source(mp)
+    if cur_src and cur_src != nfs_source:
+        return {"ok": False, "summary": "目标路径 %s 已挂载其他存储源 %s (%s)，拒绝覆盖" % (mp, cur_src, cur_fs)}
+
+    old_fstab = _read_text(fstab_path)
+    fstab_line = "%s\t%s\t%s\t%s\t0 0" % (nfs_source, mp, fs_type, mount_options)
+    out_lines = []
+    replaced = False
+    for raw in old_fstab.splitlines():
+        stripped = raw.split("#", 1)[0].strip()
+        toks = stripped.split() if stripped else []
+        if len(toks) >= 2 and os.path.normpath(toks[1]) == mp:
+            if not replaced:
+                out_lines.append(fstab_line)
+                replaced = True
+            continue
+        out_lines.append(raw)
+    if not replaced:
+        out_lines.append(fstab_line)
+    new_fstab = "\n".join(out_lines) + "\n"
+    fstab_diff = _unified_diff(old_fstab, new_fstab, fstab_path)
+
+    cmds = [
+        "mkdir -p %s" % mp,
+        "mount -t %s -o %s %s %s" % (fs_type, mount_options, nfs_source, mp),
+        "update %s -> %s" % (fstab_path, fstab_line),
+        "chmod 777 %s" % mp,
+    ]
+    if dry_run:
+        return {
+            "ok": True, "dry_run": True, "changed": True, "file_path": fstab_path,
+            "diff": fstab_diff, "already_mounted": bool(cur_src == nfs_source),
+            "summary": "预演完成：将创建目录、挂载 NFS、更新 /etc/fstab 并设置目录权限为 777",
+            "sections": {"FSTAB_DIFF": fstab_diff or "(无变更)"},
+            "raw": fstab_diff or "(无变更)",
+            "commands": cmds,
+        }
+
+    if not os.path.isdir(mp):
+        os.makedirs(mp)
+    mount_note = "已挂载同一 NFS 源，跳过重复 mount"
+    if not cur_src:
+        p = subprocess.Popen(
+            ["mount", "-t", fs_type, "-o", mount_options, nfs_source, mp],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        )
+        mo, me = p.communicate()
+        if p.returncode != 0:
+            err = (me or mo).decode("utf-8", "replace").strip() if isinstance(me, bytes) else (me or mo).strip()
+            return {"ok": False, "summary": "mount 执行失败: " + err[:300], "commands": cmds}
+        mount_note = "mount 成功"
+    backup = _atomic_write_with_backup(fstab_path, new_fstab) if new_fstab != old_fstab else ""
+    os.chmod(mp, 0o777)
+    st_mode = oct(os.stat(mp).st_mode & 0o777)
+    verify_out = "mount=%s | mode=%s | backup=%s" % (mount_note, st_mode, backup or "none")
+    return {
+        "ok": True, "changed": True, "backup_path": backup, "file_path": fstab_path,
+        "diff": fstab_diff, "summary": "NFS 挂载与 /etc/fstab 持久化完成（目录权限 777）",
+        "sections": {"VERIFY": verify_out, "FSTAB_DIFF": fstab_diff or "(无变更)"},
+        "raw": "[VERIFY]\n%s\n\n[FSTAB_DIFF]\n%s" % (verify_out, fstab_diff or "(无变更)"),
+        "commands": cmds,
+    }
+
+def _do_useradd_app(params, env_vars, dry_run):
+    import pwd
+    username = str(params.get("username") or "").strip()
+    if not re.match(r"^[a-z][a-z0-9_-]{1,30}$", username):
+        return {"ok": False, "summary": "非法用户名: " + username}
+    base_dir = os.path.normpath(os.environ.get("HOST_OPS_USER_BASE_DIR") or "/APS/usr")
+    if base_dir in ("", ".", "/"):
+        return {"ok": False, "summary": "非法用户父目录: " + base_dir}
+    home_dir = os.path.join(base_dir, username)
+    pwd_hash = str((env_vars or {}).get("HOST_OPS_USER_PASSWORD_HASH") or "")
+    cmds = [
+        "mkdir -p %s" % base_dir,
+        "useradd -m -d %s -s /bin/bash -p [ENV:HOST_OPS_USER_PASSWORD_HASH] %s" % (home_dir, username),
+        "chmod 775 %s" % home_dir,
+        "id %s" % username,
+    ]
+    user_exists = False
+    try:
+        pwd.getpwnam(username)
+        user_exists = True
+    except KeyError:
+        user_exists = False
+    if dry_run:
+        note = "用户 %s 已存在，将校验/调整家目录权限为 775（不覆盖密码）" % username if user_exists else (
+            "将确保父目录 %s 存在、创建用户 %s（家目录 %s）并设置权限 775" % (base_dir, username, home_dir)
+        )
+        precheck = "base_dir=%s(exists=%s) | home_dir=%s(exists=%s) | user_exists=%s" % (
+            base_dir, os.path.isdir(base_dir), home_dir, os.path.isdir(home_dir), user_exists,
+        )
+        return {
+            "ok": True, "dry_run": True, "changed": not user_exists,
+            "summary": "预演完成：" + note,
+            "sections": {"PRECHECK": precheck},
+            "raw": precheck,
+            "commands": cmds,
+        }
+    if not pwd_hash:
+        return {"ok": False, "summary": "缺少 HOST_OPS_USER_PASSWORD_HASH", "commands": cmds}
+    if not os.path.isdir(base_dir):
+        os.makedirs(base_dir)
+    p = subprocess.Popen(
+        ["useradd", "-m", "-d", home_dir, "-s", "/bin/bash", "-p", pwd_hash, username],
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+    )
+    uo, ue = p.communicate()
+    ua_rc = p.returncode
+    ua_out = ((uo or b"").decode("utf-8", "replace") if isinstance(uo, bytes) else (uo or "")).strip()
+    ua_err = ((ue or b"").decode("utf-8", "replace") if isinstance(ue, bytes) else (ue or "")).strip()
+    if pwd_hash:
+        ua_out = ua_out.replace(pwd_hash, "[REDACTED]")
+        ua_err = ua_err.replace(pwd_hash, "[REDACTED]")
+    if ua_rc not in (0, 9):
+        detail = ua_err or ua_out or ("exit=%d" % ua_rc)
+        return {"ok": False, "summary": "useradd 执行失败: " + detail[:300], "commands": cmds}
+    if ua_rc == 0 and not os.path.isdir(home_dir):
+        return {"ok": False, "summary": "用户已创建但家目录不存在: " + home_dir, "commands": cmds}
+    if os.path.isdir(home_dir):
+        os.chmod(home_dir, 0o775)
+        st_mode = oct(os.stat(home_dir).st_mode & 0o777)
+        chmod_msg = "%s mode=%s" % (home_dir, st_mode)
+    else:
+        chmod_msg = "skipped: existing user home dir not at %s" % home_dir
+    pi = subprocess.Popen(["id", username], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    io_, ie_ = pi.communicate()
+    id_out = ((io_ or b"").decode("utf-8", "replace") if isinstance(io_, bytes) else (io_ or "")).strip()
+    id_err = ((ie_ or b"").decode("utf-8", "replace") if isinstance(ie_, bytes) else (ie_ or "")).strip()
+    if pi.returncode != 0:
+        return {"ok": False, "summary": "id 校验失败: " + (id_err or id_out)[:300], "commands": cmds}
+    create_msg = ua_out or ("created" if ua_rc == 0 else "already exists (exit 9, password unchanged)")
+    sections = {"CREATE_USER": create_msg, "CHMOD": chmod_msg, "VERIFY_USER": id_out}
+    raw_txt = "[CREATE_USER]\n%s\n\n[CHMOD]\n%s\n\n[VERIFY_USER]\n%s" % (create_msg, chmod_msg, id_out)
+    summary = "用户创建并授权 775 完成" if ua_rc == 0 else "用户已存在（未覆盖密码），目录权限已核验"
+    return {
+        "ok": True, "changed": (ua_rc == 0), "summary": summary,
+        "sections": sections, "raw": raw_txt, "commands": cmds,
+    }
+
+
+try:
+    req = json.loads(sys.stdin.read() or "{}")
+    act = req.get("action")
+    params = req.get("params") or {}
+    dry_run = bool(req.get("dry_run", False))
+    if act == "hosts_inspect":
+        res = _do_hosts_inspect(params)
+    elif act == "hosts_config":
+        res = _do_hosts_config(params, dry_run)
+    elif act == "nfs_mount":
+        res = _do_nfs_mount(params, dry_run)
+    elif act == "useradd_app":
+        res = _do_useradd_app(params, req.get("env") or {}, dry_run)
+    else:
+        res = {"ok": False, "summary": "unsupported builtin action: " + str(act)}
+except Exception as exc:
+    res = {"ok": False, "summary": str(exc)[:300]}
+print(json.dumps(res, ensure_ascii=True))
+'''
+
+_HOST_BUILTIN_REMOTE_SH = _build_remote_py_sh(
+    _HOST_BUILTIN_REMOTE_PY, "<host_builtin>", "summary", "目标主机未找到可用的 python 解释器"
+)
+
+
+def _run_host_builtin_on_host(
+    ip: str,
+    action_id: str,
+    params: Dict[str, Any],
+    *,
+    dry_run: bool = False,
+    timeout_s: int = 45,
+    env_vars: Optional[Dict[str, str]] = None,
+) -> Dict[str, Any]:
+    req_body: Dict[str, Any] = {"action": action_id, "params": params, "dry_run": dry_run}
+    if action_id == "useradd_app":
+        pwd_hash = (env_vars or {}).get("HOST_OPS_USER_PASSWORD_HASH", "")
+        if not pwd_hash or "REPLACE_WITH_REAL" in pwd_hash:
+            return {
+                "host": ip, "ok": False, "duration_ms": 0,
+                "summary": "runner.env missing or placeholder value for HOST_OPS_USER_PASSWORD_HASH",
+                "commands": [], "sections": {}, "raw": "",
+            }
+        if not HASH_PREFIX_RE.fullmatch(pwd_hash):
+            return {
+                "host": ip, "ok": False, "duration_ms": 0,
+                "summary": "HOST_OPS_USER_PASSWORD_HASH must be a valid SHA-512/SHA-256 crypt hash",
+                "commands": [], "sections": {}, "raw": "",
+            }
+        req_body["env"] = {"HOST_OPS_USER_PASSWORD_HASH": pwd_hash}
+    payload = json.dumps(req_body, ensure_ascii=False)
+    data = _run_remote_json_ssh(ip, _HOST_BUILTIN_REMOTE_SH, payload, action_id, timeout_s, "summary")
+    data.setdefault("commands", [])
+    data.setdefault("sections", {})
+    data.setdefault("raw", data.get("summary", ""))
+    return data
+
+
+def main() -> int:
+    raw_bytes = sys.stdin.buffer.read(MAX_NGINX_STDIN_BYTES + 1)
+    if len(raw_bytes) > MAX_NGINX_STDIN_BYTES:
+        return _err("payload_too_large", f"stdin exceeds {MAX_NGINX_STDIN_BYTES} bytes")
+    try:
+        req = json.loads(raw_bytes.decode("utf-8"))
+        if not isinstance(req, dict):
+            raise ValueError("request must be a JSON object")
+    except Exception as exc:
+        return _err("invalid_json", str(exc))
+
+    action_id = str(req.get("action") or "").strip()
+    if action_id in NGINX_BUILTIN_ACTIONS:
+        return _handle_nginx_builtin(action_id, req)
+    if len(raw_bytes) > MAX_STDIN_BYTES:
+        return _err("payload_too_large", f"stdin exceeds {MAX_STDIN_BYTES} bytes")
+
+    base = _base_dir()
+    if action_id == "health":
+        return _handle_health(base)
+
+    try:
+        schema_ver, actions = _load_normalized_catalog(base)
+    except Exception as exc:
+        return _err("catalog_error", str(exc))
+
+    if action_id == "list_catalog":
+        return _emit({"ok": True, "schema_version": schema_ver, "actions": [_public_action(a) for a in actions]})
+
+    by_id = {a["id"]: a for a in actions}
+    action = by_id.get(action_id)
+    if action is None:
+        return _err("unsupported_action", f"action '{action_id}' is not registered in catalog")
+
+    try:
+        targets = _validate_targets(req.get("targets"), int(action["max_targets"]))
+        params = _validate_params(req.get("params"), action["params"])
+    except ValueError as exc:
+        return _err("validation_error", str(exc))
+
+    env_vars: Dict[str, str] = {}
+    if _action_uses_env(action):
+        loaded, env_err = _load_runner_env(_runner_env_path(base))
+        if env_err or loaded is None:
+            return _err("runner_env_error", env_err or "runner.env unavailable")
+        env_vars = loaded
+
+    dry_run = bool(req.get("dry_run", False))
+    started = time.monotonic()
+    max_workers = min(5, len(targets))
+    if action.get("builtin"):
+        with ThreadPoolExecutor(max_workers=max_workers) as pool:
+            results = list(
+                pool.map(
+                    lambda ip: _run_host_builtin_on_host(
+                        ip, action["builtin"], params, dry_run=dry_run, timeout_s=int(action["timeout_seconds"]), env_vars=env_vars
+                    ),
+                    targets,
+                )
+            )
+    else:
+        with ThreadPoolExecutor(max_workers=max_workers) as pool:
+            results = list(pool.map(lambda ip: _execute_on_host(ip, action, params, env_vars), targets))
+
+    ok_count = sum(1 for r in results if r["ok"])
+    return _emit({
+        "ok": ok_count == len(results),
+        "action_id": action["id"],
+        "action_name": action["name"],
+        "mode": action["mode"],
+        "duration_ms": int((time.monotonic() - started) * 1000),
+        "total_targets": len(results),
+        "succeeded_targets": ok_count,
+        "failed_targets": len(results) - ok_count,
+        "hosts": results,
+    })
+
+
+if __name__ == "__main__":
+    sys.exit(main())
